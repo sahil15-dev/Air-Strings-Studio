@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AirStrings Studio | Gesture instrument</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<canvas id="stage" tabindex="0" aria-label="AirStrings playing surface" aria-describedby="stageKeys"></canvas>
+<video id="cam" playsinline muted></video>
+<p id="stageKeys" class="sr-only">Focus the stage and press 1 through 0, minus, or equals to pluck strings in order. Press Escape to leave the stage or restore controls.</p>
+<div id="frameGuide" hidden aria-hidden="true"><span>9:16 capture</span></div>
+
+<header class="bar">
+  <div class="brand"><h1>AIRSTRINGS <span>STUDIO</span></h1><span class="chip" id="status"><i></i><span id="statusTxt">Pointer mode</span></span><output class="audio-status" id="audioState" aria-live="polite">Audio off</output></div>
+  <div class="tools">
+    <button class="btn" id="bMode" aria-pressed="false" hidden>Mode: Draw</button>
+    <button class="btn" id="bUndo">Undo</button>
+    <button class="btn" id="bClear">Clear</button>
+    <button class="btn" id="bCam" aria-pressed="false">Camera</button>
+    <button class="btn rec" id="bRec" aria-pressed="false">Record</button>
+    <button class="btn" id="bSet" aria-pressed="false" aria-controls="panel">Settings</button>
+    <button class="btn" id="bHelp" aria-controls="intro">Help</button>
+  </div>
+  <button class="btn focus-control" id="bFocus" aria-pressed="false" title="Show or hide performance controls">Focus</button>
+</header>
+
+<aside id="panel" hidden>
+  <div class="head"><h2>Settings</h2><button class="btn" id="bClose">Close</button></div>
+  <div class="row"><label for="sScale">Scale</label><select id="sScale">
+    <option value="pent">Pentatonic</option><option value="major">Major</option><option value="minor">Minor</option><option value="chrom">Chromatic</option><option value="free">Free (any pitch)</option></select></div>
+  <div class="row"><label for="sRoot">Root note</label><select id="sRoot"></select></div>
+  <div class="row"><label for="sTimbre">Sound</label><select id="sTimbre"><option value="natural">Warm Natural</option><option value="deep">Deep Resonance</option><option value="bright">Bright Pluck</option><option value="ambient">Soft Ambient</option><option value="electric">Electric Strings</option></select></div>
+  <div class="row"><label for="sDecay">Decay</label><input id="sDecay" type="range" min="0.6" max="4.5" step="0.1"></div>
+  <div class="row"><label for="sRev">Reverb</label><input id="sRev" type="range" min="0" max="0.7" step="0.01"></div>
+  <div class="row"><label for="sVol">Volume</label><input id="sVol" type="range" min="0" max="1" step="0.01"></div>
+  <div class="row"><label for="sGlow">Glow</label><input id="sGlow" type="range" min="0" max="1.4" step="0.05"></div>
+  <div class="row"><label for="sSpark">Sparks</label><input id="sSpark" type="range" min="0" max="1" step="0.05"></div>
+  <div class="row"><label for="sTheme">Colors</label><select id="sTheme"><option value="neon">Neon</option><option value="mono">Mono</option><option value="sunset">Sunset</option></select></div>
+  <div class="row"><label for="sQuality">Visual quality</label><select id="sQuality"><option value="auto">Auto</option><option value="0">Low</option><option value="1">Balanced</option><option value="2">High</option><option value="3">Ultra</option></select></div>
+  <div class="row"><label for="sFormat">Recording</label><select id="sFormat"><option value="stage">Full stage</option><option value="portrait">Portrait · 9:16</option></select></div>
+  <div class="checks">
+    <label><input type="checkbox" id="sSkel"> Show hand skeleton</label>
+    <label><input type="checkbox" id="sMidi"> MIDI out (if available)</label>
+  </div>
+  <details class="calibration">
+    <summary>Compare sounds</summary>
+    <div class="row"><label for="sEngine">Live synth</label><select id="sEngine"><option value="studio">Studio</option><option value="reference">Reference</option></select></div>
+    <div class="actions"><button class="btn" id="aReference">Play reference</button><button class="btn" id="aStudio">Play studio</button></div>
+    <div class="keys" id="aStatus" role="status">Same notes at matched dry levels.</div>
+  </details>
+  <details class="calibration">
+    <summary>Hand calibration</summary>
+    <div class="row"><label for="sPinch">Pinch sensitivity</label><input id="sPinch" type="range" min="0.22" max="0.42" step="0.01"></div>
+    <div class="row"><label for="sSmooth">Smoothing</label><input id="sSmooth" type="range" min="0" max="1" step="0.05"></div>
+    <div class="row"><label for="sPluck">Pluck speed</label><input id="sPluck" type="range" min="100" max="340" step="5"></div>
+    <label class="switch"><input type="checkbox" id="sMirror"> Mirror camera and hands</label>
+    <p class="keys" id="cameraCheck">Turn on the camera to check lighting and framing.</p>
+    <div class="actions"><button class="btn" id="sampleOpen">Sample open</button><button class="btn" id="samplePinch" disabled>Sample pinch</button></div>
+    <div class="keys" id="calibrationStatus" role="status">Use one hand. Hold your thumb and index apart to start.</div>
+    <button class="btn" id="bHands" aria-pressed="false">Pause hand input</button>
+  </details>
+  <details class="calibration">
+    <summary>Saved arrangements</summary>
+    <div class="row"><label for="layoutName">Name</label><input type="text" id="layoutName" maxlength="36" autocomplete="off"></div>
+    <div class="row"><label for="layoutSelect">Arrangements</label><select id="layoutSelect"><option value="">No saved arrangements</option></select></div>
+    <div class="actions"><button class="btn" id="layoutSave">Save stage</button><button class="btn" id="layoutLoad" disabled>Load</button><button class="btn" id="layoutDelete" disabled>Delete saved</button></div>
+    <p class="keys" id="layoutStatus" role="status">Arrangements stay in this browser.</p>
+  </details>
+  <button class="btn panel-fullscreen" id="bFullscreen" hidden>Enter fullscreen</button>
+  <div class="keys"><kbd>1</kbd>–<kbd>0</kbd> <kbd>-</kbd> <kbd>=</kbd> pluck on stage<br><kbd>Z</kbd> undo &nbsp; <kbd>C</kbd> clear &nbsp; <kbd>Del</kbd> remove<br><kbd>D</kbd> debug &nbsp; <kbd>R</kbd> raw joints &nbsp; <kbd>P</kbd> pause hands</div>
+</aside>
+
+<div id="hint" class="off"></div>
+
+<section id="intro" role="dialog" aria-modal="true" aria-labelledby="introTitle">
+  <div class="welcome">
+    <h2 id="introTitle">AirStrings<span>Studio</span></h2>
+    <p>Stretch a string between your hands. Play it in mid-air.</p>
+    <div class="actions">
+      <button class="btn primary" id="goCam">Start with camera</button>
+      <button class="btn" id="goPtr">Mouse or touch only</button>
+      <button class="btn" id="goBack" hidden>Back to stage</button>
+    </div>
+    <p class="fine" id="introNote" role="status">Camera and sound start when you choose how to play. Your camera stays local.</p>
+    <details class="welcome-guide">
+      <summary>Playing with hands</summary>
+      <ol class="moves">
+        <li><b>Place</b><span>Show open hands, then pinch with both. Stretch, hold the preview briefly, and release.</span></li>
+        <li><b>Play</b><span>Sweep your index finger across a string. Short strings sound higher.</span></li>
+        <li><b>Edit</b><span>Pinch an end or the center to move it. Hold a closed fist near one string to remove it.</span></li>
+      </ol>
+    </details>
+  </div>
+</section>
+
+<aside id="lesson" aria-labelledby="lessonTitle" hidden>
+  <div><h2 id="lessonTitle">Play a string</h2><p id="lessonText" role="status"></p></div>
+  <button class="btn" id="lessonSkip">Skip</button>
+</aside>
+<dialog id="clearDialog" aria-labelledby="clearTitle">
+  <form method="dialog">
+    <h2 id="clearTitle">Clear the stage?</h2>
+    <p>You can restore the strings with Undo.</p>
+    <div class="actions"><button class="btn" value="cancel" autofocus>Cancel</button><button class="btn primary" value="clear" id="confirmClear">Clear strings</button></div>
+  </form>
+</dialog>
+
+<script type="module" src="/src/main.js"></script>
+
+</body>
+</html>

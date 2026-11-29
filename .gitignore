@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.webm
+*.mp4
+*.wav
+*.pem
+*.key
+.DS_Store
+.vscode/
+.phase-qa/
+/qa/private/
