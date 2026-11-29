@@ -13,7 +13,7 @@
 
 <canvas id="stage" tabindex="0" aria-label="AirStrings playing surface" aria-describedby="stageKeys"></canvas>
 <video id="cam" playsinline muted></video>
-<p id="stageKeys" class="sr-only">Focus the stage and press 1 through 0, minus, or equals to pluck strings in order. Press Escape to leave the stage or restore controls.</p>
+<p id="stageKeys" class="sr-only">Focus the stage and press 1 through 0, minus, or equals to pluck strings in order. Press Delete to remove the selected string or Z to undo. Press Escape to leave the stage or restore controls.</p>
 <div id="frameGuide" hidden aria-hidden="true"><span>9:16 capture</span></div>
 
 <header class="bar">
@@ -63,6 +63,12 @@
     <p class="keys" id="cameraCheck">Turn on the camera to check lighting and framing.</p>
     <div class="actions"><button class="btn" id="sampleOpen">Sample open</button><button class="btn" id="samplePinch" disabled>Sample pinch</button></div>
     <div class="keys" id="calibrationStatus" role="status">Use one hand. Hold your thumb and index apart to start.</div>
+    <div class="actions">
+      <button class="btn" id="guidedHands">Guided live test</button>
+      <button class="btn" id="resetHands">Reset defaults</button>
+      <button class="btn" id="exportHands">Export diagnostics</button>
+    </div>
+    <p class="keys" id="guidedStatus" role="status">Press D to capture recent tracking and pluck events. The JSON export contains coordinates and timings only.</p>
     <button class="btn" id="bHands" aria-pressed="false">Pause hand input</button>
   </details>
   <details class="calibration">
@@ -76,7 +82,7 @@
   <div class="keys"><kbd>1</kbd>–<kbd>0</kbd> <kbd>-</kbd> <kbd>=</kbd> pluck on stage<br><kbd>Z</kbd> undo &nbsp; <kbd>C</kbd> clear &nbsp; <kbd>Del</kbd> remove<br><kbd>D</kbd> debug &nbsp; <kbd>R</kbd> raw joints &nbsp; <kbd>P</kbd> pause hands</div>
 </aside>
 
-<div id="hint" class="off"></div>
+<div id="hint" class="off" role="status"></div>
 
 <section id="intro" role="dialog" aria-modal="true" aria-labelledby="introTitle">
   <div class="welcome">

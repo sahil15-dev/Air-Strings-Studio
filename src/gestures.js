@@ -1,20 +1,35 @@
+import { POSE_GAP_MS } from './tracking.js';
+
+export const ENDPOINT_WINDOW_MS = 1200;
+
 export const Gesture = Object.freeze({
   IDLE: 'IDLE', FIRST_PINCH: 'FIRST_PINCH', TWO_HAND_PREVIEW: 'TWO_HAND_PREVIEW',
-  COMMIT_PENDING: 'COMMIT_PENDING', GRAB_NODE: 'GRAB_NODE', GRAB_BODY: 'GRAB_BODY',
+  COMMIT_PENDING: 'COMMIT_PENDING', TRACKING_GAP: 'TRACKING_GAP', GRAB_NODE: 'GRAB_NODE', GRAB_BODY: 'GRAB_BODY',
   STRUM: 'STRUM', DELETE_CONFIRM: 'DELETE_CONFIRM'
 });
 
-export function advanceHandPreview(preview, actors, now) {
+export function advanceHandPreview(preview, actors, now, blocked) {
+  if (blocked) return preview ? { settled: preview.ids, reason: blocked } : {};
   if (!preview) {
     const [a, b] = actors.filter(actor => actor.pinch && actor.st.phase === Gesture.FIRST_PINCH &&
-      now - actor.st.pinchAt <= 650);
+      now - actor.st.pinchAt <= ENDPOINT_WINDOW_MS);
     if (!b) return {};
     return { preview: { phase: Gesture.TWO_HAND_PREVIEW, ids: [a.id, b.id], since: now,
       armed: false, last: { A: a.pt, B: b.pt } } };
   }
   const [a, b] = preview.ids.map(id => actors.find(actor => actor.id === id));
-  if (!a || !b) return { settled: preview.ids };
-  if (!a.pinch || !b.pinch) return { settled: preview.ids, commit: preview.armed ? preview.last : undefined };
+  const gap = preview.gapSince ?? now;
+  if (now - gap >= POSE_GAP_MS) return { settled: preview.ids, reason: 'Lost an endpoint' };
+  if (!a || !b) return { preview: { ...preview, phase: Gesture.TRACKING_GAP, gapSince: gap } };
+  if (preview.gapSince !== undefined) {
+    if (!a.pinch || !b.pinch || a.opening || b.opening) {
+      return { settled: preview.ids, reason: 'Pinch opened during tracking loss' };
+    }
+    return { preview: { ...preview, phase: Gesture.TWO_HAND_PREVIEW,
+      since: preview.since + now - gap, gapSince: undefined } };
+  }
+  if (!a.pinch || !b.pinch) return { settled: preview.ids,
+    commit: preview.armed ? preview.last : undefined, reason: preview.armed ? undefined : 'Released before both endpoints settled' };
   if (a.opening || b.opening) return { preview: { ...preview, phase: Gesture.COMMIT_PENDING } };
   return { preview: { ...preview, phase: Gesture.TWO_HAND_PREVIEW, armed: now - preview.since >= 90, last: { A: a.pt, B: b.pt } } };
 }
@@ -50,23 +65,49 @@ export function allowPluck(cooldowns, finger, stringId, now, cooldownMs) {
   return true;
 }
 
-// The index has to leave the string's dead zone on both sides. Stale samples,
-// implausible jumps and movement along the string do not produce a note.
-export function handCrossing(contacts, stringId, tip, a, b, now, deadZone, minSpeed) {
-  const distance = relativeToString(tip, a, b).d;
-  if (Math.abs(distance) < deadZone) return { reason: 'Inside contact dead zone' };
-  const side = Math.sign(distance);
+// Arm outside the fingertip radius, then check each real movement segment.
+// Retain an intersection briefly if its first sample lands exactly on the line.
+export function handCrossing(contacts, stringId, tip, a, b, now, radius, minSpeed) {
+  const axis = relativeToString(tip, a, b), distance = axis.d;
+  const side = Math.sign(distance), outside = Math.abs(distance) >= radius;
   const previous = contacts.get(stringId);
-  contacts.set(stringId, { tip, a, b, at: now, side });
-  if (!previous || previous.side === side) return { reason: 'Waiting for index to cross' };
-  const elapsed = (now - previous.at) / 1000;
-  if (elapsed <= 0 || elapsed > .15) return { reason: 'Crossing too slow or stale' };
-  const { x, y, length } = relativeToString(tip, a, b);
-  const travel = Math.abs(x * (tip.y - previous.tip.y) - y * (tip.x - previous.tip.x)) / length;
-  const velocity = travel / elapsed;
-  if (velocity < minSpeed || velocity > 3300) return { reason: 'Crossing velocity out of range' };
-  const hit = pluckCrossing(previous.tip, tip, a, b, previous, deadZone * 1.25);
-  return hit ? { hit, velocity } : { reason: 'Endpoint or moving string rejection' };
+  const sample = { tip, a, b, at: now, distance, side: outside ? side : 0, candidate: null };
+  contacts.set(stringId, sample);
+  if (!previous) return { reason: 'Waiting for consecutive samples', distance };
+  const elapsed = now - previous.at;
+  if (elapsed < 8 || elapsed > 150) {
+    sample.side = 0;
+    return { reason: 'Tracking interval rejected', distance, elapsed };
+  }
+  if (a.x !== previous.a.x || a.y !== previous.a.y || b.x !== previous.b.x || b.y !== previous.b.y) {
+    return { reason: 'String moved', distance, elapsed };
+  }
+  const normalTravel = distance - previous.distance;
+  const speed = Math.abs(normalTravel) * 1000 / elapsed;
+  const result = { distance, elapsed, speed, movement: Math.hypot(tip.x - previous.tip.x, tip.y - previous.tip.y),
+    from: previous.tip, intersection: false };
+  const armed = previous.side;
+  if (!armed) return { ...result, reason: 'Waiting outside contact radius' };
+  sample.side = armed;
+  if (side === armed) return { ...result, reason: 'Index stayed on the same side' };
+  let candidate = previous.candidate;
+  if (!candidate && Math.sign(previous.distance) === armed) {
+    const hit = pluckCrossing(previous.tip, tip, a, b);
+    if (hit) candidate = { hit, velocity: speed, at: now };
+    else if (side === -armed) {
+      sample.side = outside ? side : 0;
+      return { ...result, reason: 'Outside playable segment or tangential contact' };
+    }
+  }
+  if (candidate && now - candidate.at <= 150) sample.candidate = candidate;
+  if (!sample.candidate || Math.abs(distance) < radius * .45) {
+    return { ...result, intersection: Boolean(sample.candidate), reason: 'Waiting for a clear crossing' };
+  }
+  sample.side = outside ? side : 0;
+  sample.candidate = null;
+  return candidate.velocity >= minSpeed
+    ? { ...result, ...candidate, intersection: true }
+    : { ...result, intersection: true, reason: 'Crossing below movement sensitivity' };
 }
 
 export function advanceDelete(hold, target, now, durationMs) {

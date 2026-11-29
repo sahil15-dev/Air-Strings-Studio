@@ -1,5 +1,11 @@
 import { centerCrop } from './studio-state.js';
 
+export function signalPeak(samples) {
+  let peak = 0;
+  for (const value of samples) peak = Math.max(peak, Math.abs(value));
+  return peak;
+}
+
 export function prepareVideo(stage, format) {
   const portrait = format === 'portrait';
   const surface = portrait ? document.createElement('canvas') : stage;

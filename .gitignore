@@ -5,10 +5,15 @@ dist/
 !.env.example
 *.webm
 *.mp4
+!/docs/demo/neon-reverie.mp4
 *.wav
 *.pem
 *.key
 .DS_Store
 .vscode/
 .phase-qa/
+/artifacts/website-qa/
 /qa/private/
+AGENTS.md
+/legacy/
+/docs/private/

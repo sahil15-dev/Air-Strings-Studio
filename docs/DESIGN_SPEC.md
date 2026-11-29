@@ -2,7 +2,7 @@
 
 The full-bleed stage keeps the instrument and the player's hands in view. The dim mirrored camera or dark pointer-mode background gives thin strings contrast without requiring a modeled instrument.
 
-- Idle strings have fine, near-white strokes, ruler ticks at 12 CSS pixels, and colored ring-and-bar terminals. Active strings retain a bright core, four fading ghost trails, sparks, and localized glow. Their motion is intentionally slowed so the shape is legible.
+- Idle strings have fine, near-white strokes and colored ring-and-bar terminals. Ruler ticks at 12 CSS pixels return on active or selected strings when the stage is crowded. Active waves layer above idle strings with a bright core, tier-dependent ghost trails, sparks, and localized glow. Their motion is intentionally slowed so the shape is legible.
 - Pink `#ff4fd8`, cyan `#38e8ff`, lime `#8dff6a`, gold `#ffe066`, and orange `#ff9d42` mark different strings against `#05060b`. Green `#22c55e` bones and red `#ef4444` joints show the hand pose. White finger rings turn orange during a pinch.
 - Space Grotesk carries controls and instructions. IBM Plex Mono carries note, pitch and debug data. The compact top bar and right settings drawer keep the playing surface open. On small screens the bar wraps and the intro and settings stay inset.
 - The dashed stretch preview shows the current pitch before release. Reduced-motion mode keeps pitch, color and terminal feedback while omitting wave motion, sparks and expanding rings.
@@ -18,6 +18,8 @@ Guided practice lights the first existing string and advances after a real pluck
 Each strike displaces a four-mode standing wave around the contact position. The wave's slower display frequency makes the shape legible while the audio engine uses the actual tuned frequency. Ghost trails sample older states of the same wave. Contact sparks leave perpendicular to the string, dust drifts briefly, and narrow pulses move toward the terminals. Creation lights the terminals, gripping adds orange rings and a pitch readout, and deletion fades the string from the stage. These accents follow instrument events.
 
 The quality tiers reduce stroke count, samples, and backing-store resolution before affecting input or audio. Reduced motion retains the pitch label, completion cues, and focus states while dropping the traveling trails and particles. In reduced motion, string creation and removal happen at once and the note label stays in place.
+
+At higher string counts the idle strokes recede, and the latest note keeps the pitch label. Both measures leave the bright wave and travel of each pluck readable. Hover and selection use the existing orange endpoint ring as an edit cue.
 
 ## Verification targets
 

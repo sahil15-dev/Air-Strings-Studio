@@ -1,11 +1,11 @@
 import { Audio } from './audio/audio-engine.js';
 import { clamp, MIN_LENGTH, physicalLengthToHz, quantizeHz } from './pitch.js';
 import { cameraCover, dist, HandTracker } from './tracking.js';
-import { advanceDelete, advanceHandPreview, allowPluck, Gesture, handCrossing, pluckCrossing } from './gestures.js';
+import { advanceDelete, advanceHandPreview, allowPluck, ENDPOINT_WINDOW_MS, Gesture, handCrossing, pluckCrossing } from './gestures.js';
 import { autoQuality, energyFronts, QUALITY, strike, strikeEnergy, waveCoefficients, waveOffset } from './physics.js';
 import { centerCrop, DEFAULT_STRINGS, MAX_LAYOUTS, MAX_STRINGS, normalizedStrings, readArrangement, readLibrary } from './studio-state.js';
-import { calibratePinch, frameLighting } from './calibration.js';
-import { prepareVideo } from './recording.js';
+import { calibrateMovement, calibratePinch, frameLighting } from './calibration.js';
+import { prepareVideo, signalPeak } from './recording.js';
 import { StageEffects } from './stage-effects.js';
 (() => {
 'use strict';
@@ -35,7 +35,7 @@ const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,1
 const LS = 'airstrings.v1';
 const DEF = { scale: 'pent', root: 0, decay: 2.2, reverb: 0.25, vol: .67, glow: 0.8, sparks: 0.7,
   theme: 'neon', skeleton: true, midi: false, timbre: 'natural', engine: 'studio', sensitivity: .32, smoothing: .5,
-  pluckSpeed: 175, quality: 'auto', format: 'stage', mirror: true };
+  pluckSpeed: 175, quality: '1', format: 'stage', mirror: true };
 const set = { ...DEF };
 let autoTier = 1, quality = QUALITY[1], qualityFrames = 0, qualityMs = 0, qualitySlow = 0;
 let mode = 'draw';
@@ -97,7 +97,6 @@ function load() {
   const defaults = DEFAULT_STRINGS.map(([x, y, bx, by], ci) => ({ a: { x, y }, b: { x: bx, y: by }, ci }));
   restoreArrangement(readArrangement(j?.strings) ?? defaults);
 }
-function trimStrings() { const l = live(); for (let i = 0; i < l.length - CFG.maxStrings; i++) l[i].dying = true; }
 
 /* ============================== pitch ============================== */
 const tune = length => quantizeHz(physicalLengthToHz(length, W, H), set.scale, set.root);
@@ -127,21 +126,30 @@ function burst(x, y, n, nx, ny, col) {
 /* ============================== pluck ============================== */
 let plucks = 0, made = 0, lastPluck = null;
 const visualNotes = [];
-function pluckString(s, u, vel) {
+function pluckString(s, u, vel, { onSchedule, resumeKey = false } = {}) {
   const L = lenOf(s), t = tune(L), uu = clamp(u, .06, .94);
   const decay = set.decay;
   const status = lastPluck = { frequency: t.frequency, start: null, displayed: null };
   plucks++;
-  if (lessonStep === 'play') setLesson('place');
   Audio.pluck(t.frequency, vel, uu, clamp(((s.a.x + s.b.x) / W) - 1, -.8, .8), decay, start => {
+    onSchedule?.(start, t.frequency);
+    if (start === null) {
+      if (lastPluck === status && !audioRetryShown) {
+        audioRetryShown = true;
+        $('#audioState').textContent = 'Audio paused';
+        flashHint('Audio is paused. Click the stage or press a note to resume.', 4500);
+      }
+      return;
+    }
+    if (lessonStep === 'play') setLesson('place');
     status.start = start;
     if (visualNotes.length < 96) visualNotes.push({ s, uu, vel, t, decay, start, status });
-  });
+  }, resumeKey);
   midiNote(t.midi, vel);
 }
 
 function showPluck({ s, uu, vel, t, decay, start, status }, now) {
-  if (s.dying || !strings.includes(s)) return;
+  if (s.dying || (!strings.includes(s) && s !== guide?.practice)) return;
   const L = lenOf(s), T = start / 1000;
   if (!reducedMotion.matches) {
     s.plucks.push(strike(T, L, t.frequency, uu, vel, decay));
@@ -163,16 +171,73 @@ const tracker = new HandTracker(), hands = tracker.tracks;
 let camOn = false, stream = null, landmarker = null, modelLoading = null;
 let lastVT = -1, detErrors = 0, detMs = 0, lastInferMs = 0, cameraRequest = 0, cameraOpening = false;
 let cameraWidth = 1280, cameraHeight = 720, cover;
+const cameraFrame = document.createElement('canvas');
+const cameraFrameContext = cameraFrame.getContext('2d', { alpha: false });
+let observedFrameAt = -Infinity;
 let videoFrame = null, videoCallback = null, inferenceFps = 0, handsPaused = false;
+let lastMediaTime = -1, lastDetectionAt = -Infinity, audioRetryShown = false;
+const inferenceSamples = [];
 let lastHandAction = 'Waiting for open hands';
+let previewFeedback = 'Waiting for a pinch';
 let rawLandmarks = false;
 let synthetic = false;
+let guide = null, captureHandLog = false;
+const handLog = [];
+const handLogLimit = 360;
+const diagnosing = () => dbg || captureHandLog;
+const pointData = point => point ? [Math.round(point.x * 10) / 10, Math.round(point.y * 10) / 10] : null;
+
+function logHandEvent(type, fields) {
+  if (handLog.length === handLogLimit) handLog.shift();
+  handLog.push({ t: Math.round(performance.now()), type, source: synthetic ? 'synthetic' : camOn ? 'camera' : 'unavailable', ...fields });
+}
+
+function traceCrossing(track, string, crossing, reason) {
+  if (!diagnosing()) return;
+  logHandEvent('crossing', { hand: track.id, generation: track.generation, finger: 8, string: string.id,
+    sampleMs: track.lastSeen, intervalMs: crossing.elapsed ?? null, speed: crossing.speed ?? null,
+    crossingSpeed: crossing.velocity ?? null,
+    movement: crossing.movement ?? null, distance: crossing.distance, intersection: crossing.intersection ?? false,
+    u: crossing.hit?.u ?? null, from: pointData(crossing.from), to: pointData(track.raw[8]),
+    a: pointData(string.a), b: pointData(string.b), reason });
+}
+
+function diagnosticReport() {
+  return {
+    version: 1, viewport: [W, H], backingStore: [stage.width, stage.height],
+    intrinsicVideo: camOn ? [cam.videoWidth, cam.videoHeight] : null, crop: { ...cover },
+    settings: { sensitivity: set.sensitivity, smoothing: set.smoothing, pluckSpeed: set.pluckSpeed },
+    events: handLog.slice()
+  };
+}
+
+function exportHandDiagnostics() {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(diagnosticReport(), null, 2)], { type: 'application/json' }));
+  link.download = 'airstrings-hand-diagnostics.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+}
 
 function processDetection(result, now, injected = false) {
   if (injected && !synthetic && !camOn) setStatus('Synthetic landmarks', 'busy');
   synthetic = injected;
   tracker.update(result, now, cover, set);
   collectCalibration(now);
+  updateGuide(now);
+  if (diagnosing()) {
+    const poses = [...hands.values()].filter(track => track.visible);
+    logHandEvent('tracking', { sampleMs: now, count: tracker.detected, reason: tracker.reason,
+      stage: [W, H, DPR], crop: [cover.x, cover.y, cover.w, cover.h], mirror: cover.mirrored,
+      renderFps: fps, detectionFps: synthetic ? null : inferenceFps, inferenceMs: synthetic ? null : detMs,
+      hands: poses.map(track => ({ hand: track.id, generation: track.generation,
+        handednessScore: track.handedScore ?? null, pinch: track.ratio, eligible: track.precise && track.neutral,
+        rawThumb: pointData(track.raw[4]), rawIndex: pointData(track.raw[8]),
+        filteredThumb: track.precise ? pointData(track.lm[4]) : null,
+        filteredIndex: track.precise ? pointData(track.lm[8]) : null })),
+      unassigned: tracker.overlappingPoses.map(pose => ({ handednessScore: pose.handedScore ?? null,
+        rawThumb: pointData(pose.raw[4]), rawIndex: pointData(pose.raw[8]) })) });
+  }
 }
 
 const cameraCheck = $('#cameraCheck');
@@ -185,7 +250,7 @@ function refreshCover() {
   cover = { ...cameraCover(W, H, cameraWidth, cameraHeight), mirrored: set.mirror };
 }
 function monitorCamera(now) {
-  if (!cameraCheck.closest('details').open || $('#panel').hidden || now < nextLighting) return;
+  if ((!guide && (!cameraCheck.closest('details').open || $('#panel').hidden)) || now < nextLighting) return;
   nextLighting = now + 400;
   if (camOn && cam.readyState >= 2 && lightingContext) {
     lightingContext.drawImage(cam, 0, 0, 24, 16);
@@ -200,6 +265,131 @@ function monitorCamera(now) {
   const clipped = visible.some(track => track.raw.some(p => p.x < 12 || p.x > W - 12 || p.y < 12 || p.y > H - 12));
   const text = synthetic ? 'Synthetic landmarks.' : `${cameraWidth}×${cameraHeight} · ${lightStatus}`;
   cameraCheck.textContent = `${text} ${clipped ? 'Move hands toward the center.' : `${usable} of ${visible.length} hands ready.`}`;
+}
+
+const guideInstructions = {
+  open: '1 of 5 · Show both open hands, with fingers inside the stage.',
+  pinch: '2 of 5 · Touch thumb and index together on both hands. Hold briefly.',
+  release: '3 of 5 · Release both pinches and hold your fingers apart.',
+  move: '4 of 5 · Move both open hands across the stage. Keep fingertips in view.',
+  practice: '5 of 5 · Sweep the practice string twice, including one slow pass.'
+};
+
+function guideStep(phase) {
+  Object.assign(guide, { phase, last: -Infinity, samples: [], origins: new Map(), moved: new Set() });
+  if (phase === 'open') guide.threshold = null;
+  $('#guidedStatus').textContent = guideInstructions[phase];
+  hintTimer = -Infinity;
+  logHandEvent('calibration', { phase });
+}
+
+function startGuidedHands() {
+  if (guide) return finishGuide('Guided test stopped. Export diagnostics to review the last attempts.');
+  if ((!camOn && !synthetic) || calibration || handsPaused) {
+    $('#guidedStatus').textContent = 'Start the camera and resume hand input before beginning.';
+    return;
+  }
+  cancelHandActions();
+  handLog.length = 0;
+  captureHandLog = true;
+  guide = { speeds: [], ids: null, practice: null };
+  $('#guidedHands').textContent = 'Stop guided test';
+  guideStep('open');
+  toggleSettings(false);
+}
+
+function finishGuide(message) {
+  if (!guide) return;
+  logHandEvent('calibration', { phase: guide.phase, reason: message });
+  guide = null;
+  captureHandLog = false;
+  $('#guidedHands').textContent = 'Guided live test';
+  $('#guidedStatus').textContent = message;
+  flashHint(message, 5000);
+}
+
+function updateGuide(now) {
+  if (!guide || guide.phase === 'complete') return;
+  const tracks = [...hands.values()].filter(track => track.visible && track.precise);
+  if (guide.phase === 'practice') {
+    guide.warning = tracks.some(track => track.neutral && !track.pinch) ? ''
+      : lightStatus && !lightStatus.includes('usable') ? lightStatus : 'Show an open index finger to resume the practice sweep.';
+    return;
+  }
+  const framed = tracks.length === 2 && tracks.every(track => [0, 4, 8].every(index => {
+    const { x, y } = track.raw[index];
+    return x >= 8 && x <= W - 8 && y >= 8 && y <= H - 8;
+  }));
+  guide.warning = framed ? '' : lightStatus && !lightStatus.includes('usable') ? lightStatus : 'Keep both hands inside the visible stage.';
+  if (!framed || now - guide.last > 180) {
+    guide.samples.length = 0;
+    guide.origins.clear();
+    guide.moved.clear();
+  }
+  if (!framed) return;
+  const ids = tracks.map(track => track.id + ':' + track.generation).sort().join(',');
+  if (guide.phase !== 'open' && guide.ids !== ids) {
+    guideStep('open');
+    guide.warning = 'Tracking changed. Show both open hands again.';
+    return;
+  }
+  guide.last = now;
+  const ratios = tracks.map(track => track.ratio);
+  if (guide.phase === 'move') {
+    if (tracks.some(track => track.fistCandidate || track.ratio < guide.threshold + .14)) {
+      guide.warning = 'Keep your thumb and index apart while moving both hands.';
+      return;
+    }
+    for (const track of tracks) {
+      const p = track.raw[8];
+      if (!guide.origins.has(track.id)) guide.origins.set(track.id, p);
+      if (dist(guide.origins.get(track.id), p) >= .12 * Math.min(W, H)) guide.moved.add(track.id);
+    }
+    if (guide.moved.size !== 2) return;
+    guide.practice = mk({ x: W * .18, y: H * .53 }, { x: W * .82, y: H * .53 }, 1);
+    guide.practice.alpha = 1;
+    guideStep('practice');
+    return;
+  }
+  const value = guide.phase === 'pinch' ? Math.max(...ratios) : Math.min(...ratios);
+  const valid = guide.phase === 'pinch' ? value <= .36 && tracks.every(track => !track.fist)
+    : value >= (guide.threshold ?? set.sensitivity) + .14 && tracks.every(track => !track.fist);
+  if (!valid) { guide.samples.length = 0; return; }
+  guide.samples.push(value);
+  if (guide.samples.length < 6) return;
+  if (guide.phase === 'open') {
+    guide.ids = ids;
+    guide.open = guide.samples;
+    guideStep('pinch');
+  } else if (guide.phase === 'pinch') {
+    guide.threshold = calibratePinch(guide.open, guide.samples);
+    if (guide.threshold === null) {
+      guideStep('open');
+      guide.warning = 'Open and pinched poses were too similar. Face your palms toward the camera.';
+    } else guideStep('release');
+  } else guideStep('move');
+}
+
+function completePractice(speed) {
+  if (speed < 70) return;
+  guide.speeds.push(speed);
+  const pluckSpeed = calibrateMovement(guide.speeds, set.pluckSpeed);
+  if (pluckSpeed === null) {
+    $('#guidedStatus').textContent = 'One crossing accepted. Sweep through the string again.';
+    hintTimer = -Infinity;
+    return;
+  }
+  set.sensitivity = Math.round(guide.threshold * 100) / 100;
+  set.pluckSpeed = pluckSpeed;
+  $('#sPinch').value = set.sensitivity;
+  $('#sPluck').value = pluckSpeed;
+  save();
+  // Leave the practice string active long enough to draw the final scheduled note.
+  guide.phase = 'complete';
+  const completed = guide;
+  setTimeout(() => {
+    if (guide === completed) finishGuide('Calibration saved. Open Hand calibration to export diagnostics.');
+  }, 550);
 }
 function collectCalibration(now) {
   if (!calibration) return;
@@ -237,7 +427,7 @@ async function samplePose(kind) {
     const sensitivity = calibratePinch(openSample, samples);
     pinch.disabled = false;
     if (sensitivity === null) {
-      status.textContent = 'The poses were too similar. Spread your fingers for the open sample.';
+      status.textContent = 'Could not separate open and pinch poses. Face the palm toward the camera, then resample.';
     } else {
       set.sensitivity = Math.round(sensitivity * 100) / 100;
       $('#sPinch').value = set.sensitivity;
@@ -310,10 +500,15 @@ async function startCamera() {
 function stopCamera() {
   cameraRequest++;
   cameraOpening = camOn = false;
-  tracker.clear();
+  cancelHandActions();
+  finishGuide('Camera stopped. Start it again to resume calibration.');
   if (videoCallback !== null) cam.cancelVideoFrameCallback?.(videoCallback);
   videoCallback = videoFrame = null;
   lastVT = -1;
+  lastMediaTime = -1;
+  lastDetectionAt = -Infinity;
+  observedFrameAt = -Infinity;
+  inferenceSamples.length = 0;
   lastInferMs = detMs = inferenceFps = 0;
   stream?.getTracks().forEach(track => track.stop());
   stream = cam.srcObject = null;
@@ -335,7 +530,7 @@ async function loadModel(request) {
             delegate
           },
           runningMode: 'VIDEO', numHands: 2,
-          minHandDetectionConfidence: .6, minHandPresenceConfidence: .62, minTrackingConfidence: .65
+          minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5
         });
         try {
           return await HandLandmarker.createFromOptions(fileset, options('GPU'));
@@ -362,26 +557,36 @@ function trackFrame(now) {
     cameraWidth = cam.videoWidth;
     cameraHeight = cam.videoHeight;
     refreshCover();
-    tracker.clear();
+    cancelHandActions();
   }
   if (!landmarker) return;
-  const interval = Math.max(28, Math.min(65, detMs * 1.65));
-  const frame = cam.requestVideoFrameCallback ? videoFrame : { id: cam.currentTime, time: now };
-  if (!frame || frame.id === lastVT || now - lastInferMs < interval) return;
-  if (lastInferMs) {
-    const hz = 1000 / (now - lastInferMs);
-    inferenceFps = inferenceFps ? .8 * inferenceFps + .2 * hz : hz;
-  }
+  const interval = Math.min(65, detMs * 1.4);
+  const frame = videoFrame && now - videoFrame.time < 160 ? videoFrame : null;
+  if ((frame ? frame.id === lastVT : cam.currentTime === lastMediaTime) || now - lastInferMs < interval) return;
   lastInferMs = now;
-  lastVT = frame.id;
+  if (frame) lastVT = frame.id;
+  lastMediaTime = cam.currentTime;
   try {
     const started = performance.now();
+    if (cameraFrame.width !== cameraWidth || cameraFrame.height !== cameraHeight) {
+      cameraFrame.width = cameraWidth;
+      cameraFrame.height = cameraHeight;
+    }
+    cameraFrameContext.drawImage(cam, 0, 0, cameraWidth, cameraHeight);
     // The MediaPipe instance outlives camera restarts, so keep its timestamp monotonic.
-    const result = landmarker.detectForVideo(cam, now);
+    const result = landmarker.detectForVideo(cameraFrame, now);
     detMs = performance.now() - started;
-    processDetection(result, Math.min(now, frame.time));
+    if (now - lastDetectionAt >= 500) inferenceSamples.length = 0;
+    inferenceSamples.push(now);
+    while (now - inferenceSamples[0] > 1000) inferenceSamples.shift();
+    inferenceFps = inferenceSamples.length > 1
+      ? (inferenceSamples.length - 1) * 1000 / (now - inferenceSamples[0]) : 0;
+    lastDetectionAt = now;
+    observedFrameAt = now;
+    processDetection(result, now);
     detErrors = 0;
   } catch {
+    observedFrameAt = -Infinity;
     processDetection({}, now);
     if (++detErrors > 8) {
       landmarker.close();
@@ -393,7 +598,7 @@ function trackFrame(now) {
 
 /* ============================== gestures ============================== */
 const act = new Map(), ptrs = new Map(), handCooldowns = new Map();
-let handPreview = null, pointerDraw = null;
+let handPreview = null, pointerDraw = null, hoverGrip = null, selection = null;
 function segPt(p, a, b) {
   const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy || 1;
   const u = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0, 1);
@@ -467,18 +672,21 @@ function commitCreate({ A, B }, previewNote = true) {
   B = inScreen(B);
   if (dist(A, B) < MIN_LENGTH) {
     flashHint('Too short. Stretch the string further.', 2500);
-    return;
+    return 'Endpoints too close';
   }
-  if (!previewNote && strings.some(s => !s.dying &&
+  if (strings.some(s => !s.dying &&
       Math.min(dist(s.a, A) + dist(s.b, B), dist(s.a, B) + dist(s.b, A)) < 42)) {
     flashHint('A string is already here. Stretch somewhere clear.', 2200);
-    return;
+    return 'Duplicate string';
+  }
+  if (live().length >= CFG.maxStrings) {
+    flashHint('Stage full. Remove a string to make room.', 2800);
+    return 'Stage full';
   }
   pushUndo();
   const s = mk(A, B);
   s.flash = .7;
   strings.push(s);
-  trimStrings();
   made++;
   if (lessonStep === 'place') setLesson('done');
   if (!reducedMotion.matches && quality.dust) {
@@ -506,26 +714,43 @@ function strum(previous, current, seconds, finger, radius, cooldowns, now) {
   return sounded;
 }
 
-function handStrum(actor) {
+function handStrum(actor, movingStrings) {
   const { tr, st } = actor;
   const deadZone = clamp(tr.size * .085, 5, 12);
-  let sounded = false;
-  for (const s of strings) {
+  let sounded = false, closest = null;
+  for (const s of guide?.practice ? [guide.practice] : strings) {
     if (s.dying) continue;
-    const crossing = handCrossing(st.contacts, s.id, tr.lm[8], s.a, s.b, tr.lastSeen, deadZone, set.pluckSpeed);
+    if (movingStrings.has(s)) {
+      st.contacts.delete(s.id);
+      if (diagnosing()) logHandEvent('blocked', { hand: tr.id, string: s.id, reason: 'String being grabbed' });
+      continue;
+    }
+    const sampleAt = tr.lastSeen;
+    const crossing = handCrossing(st.contacts, s.id, tr.raw[8], s.a, s.b, sampleAt, deadZone, guide ? 70 : set.pluckSpeed);
+    if (diagnosing() && (crossing.intersection || !closest || Math.abs(crossing.distance) < Math.abs(closest.crossing.distance))) {
+      closest = { s, crossing };
+    }
     if (!crossing.hit) {
       if (!sounded) lastHandAction = crossing.reason;
       continue;
     }
-    if (tr.lastSeen - (handCooldowns.get(s.id) ?? -Infinity) < 95) {
-      if (!sounded) lastHandAction = 'Repeat inside string cooldown';
+    const finger = tr.id + ':8';
+    if (!allowPluck(handCooldowns, finger, s.id, tr.lastSeen, 95)) {
+      lastHandAction = 'Repeat inside finger and string cooldown';
+      traceCrossing(tr, s, crossing, lastHandAction);
       continue;
     }
-    handCooldowns.set(s.id, tr.lastSeen);
-    pluckString(s, crossing.hit.u, clamp(crossing.velocity / 1500, .12, .93));
+    traceCrossing(tr, s, crossing, 'Intersection accepted');
+    const traceNote = diagnosing();
+    pluckString(s, crossing.hit.u, clamp(crossing.velocity / 1500, .12, .93), { onSchedule: (start, frequency) => {
+      if (traceNote) logHandEvent('note', { hand: tr.id, string: s.id, frequency, scheduled: start !== null,
+        leadMs: start === null ? null : start - sampleAt });
+      if (start !== null && s === guide?.practice) completePractice(crossing.velocity);
+    } });
     sounded = true;
     lastHandAction = 'Index crossed string ' + s.id;
   }
+  if (!sounded && closest && !closest.crossing.hit) traceCrossing(tr, closest.s, closest.crossing, closest.crossing.reason);
   if (st.contacts.size > CFG.maxStrings) {
     for (const id of st.contacts.keys()) {
       if (!strings.some(s => s.id === id && !s.dying)) st.contacts.delete(id);
@@ -536,8 +761,16 @@ function handStrum(actor) {
 
 function updateHands(now) {
   const actors = [], present = new Set();
+  const blocked = handsPaused ? 'Hand input paused' : comparing || calibration || clearDialog.open ||
+    (guide && !guide.practice) ? 'Hand input busy' : '';
   for (const tr of hands.values()) {
-    if (!tr.visible || !tr.neutral || !tr.precise || handsPaused || comparing || calibration || clearDialog.open) continue;
+    if (!tr.visible || !tr.neutral || !tr.precise || blocked) {
+      if (diagnosing() && tr.visible && tr.loggedAt !== tr.lastSeen) {
+        tr.loggedAt = tr.lastSeen;
+        logHandEvent('blocked', { hand: tr.id, reason: blocked || (!tr.precise ? 'Pose continuity rejected' : 'Waiting for open hand') });
+      }
+      continue;
+    }
     const id = tr.id + ':' + tr.generation;
     present.add(id);
     let st = act.get(id);
@@ -545,42 +778,74 @@ function updateHands(now) {
       st = { phase: Gesture.IDLE, pinch: false, grab: null, hold: null, deleteLatched: false, contacts: new Map() };
       act.set(id, st);
     }
-    if (tr.pinch && !st.pinch) {
-      const radius = { node: clamp(tr.size * .31, 16, 34), body: clamp(tr.size * .17, 9, 21) };
-      st.grab = beginGrip(tr.pinchPt, radius);
-      st.pinchAt = tr.lastSeen;
-      st.phase = st.grab ? (st.grab.which === 'body' ? Gesture.GRAB_BODY : Gesture.GRAB_NODE) : Gesture.FIRST_PINCH;
-    } else if (!tr.pinch && st.pinch && st.grab) endGrip(st);
-    if (tr.pinch && st.grab && tr.fresh && !tr.opening) moveGrip(tr.pinchPt, st.grab);
+    if (!tr.pinch && st.pinch && st.grab) endGrip(st);
     actors.push({ id, tr, st, pt: tr.pinchPt, pinch: tr.pinch, opening: tr.opening,
-      released: st.pinch && !tr.pinch, palm: tr.palm });
+      justPinched: !guide && tr.pinch && !st.pinch, released: st.pinch && !tr.pinch, palm: tr.palm });
     st.pinch = tr.pinch;
   }
   for (const [id, st] of act) {
     if (present.has(id)) continue;
     endGrip(st);
+    st.contacts.clear();
+    if (!blocked && handPreview?.ids.includes(id)) continue;
     act.delete(id);
   }
-  const result = advanceHandPreview(handPreview, actors, now);
+  const newPinches = actors.filter(actor => actor.justPinched);
+  // Pair with an existing free endpoint before a new pinch can grab a string.
+  const creating = newPinches.length === 2 || actors.some(actor =>
+    !actor.justPinched && actor.pinch && actor.st.phase === Gesture.FIRST_PINCH &&
+    now - actor.st.pinchAt <= ENDPOINT_WINDOW_MS);
+  for (const { tr, st } of newPinches) {
+    const radius = { node: clamp(tr.size * .31, 16, 34), body: clamp(tr.size * .17, 9, 21) };
+    st.grab = creating ? null : beginGrip(tr.pinchPt, radius);
+    st.pinchAt = tr.lastSeen;
+    st.phase = st.grab ? (st.grab.which === 'body' ? Gesture.GRAB_BODY : Gesture.GRAB_NODE) : Gesture.FIRST_PINCH;
+  }
+  for (const { tr, st } of actors) {
+    if (tr.pinch && st.grab && tr.fresh && !tr.opening) moveGrip(tr.pinchPt, st.grab);
+  }
+  const result = advanceHandPreview(handPreview, actors, now, blocked);
   handPreview = result.preview ?? null;
-  if (result.commit) commitCreate(result.commit, false);
+  if (result.commit) {
+    const rejection = commitCreate(result.commit, false);
+    previewFeedback = rejection || 'String created';
+    if (!rejection) flashHint(previewFeedback, 1300);
+  } else if (result.reason) {
+    previewFeedback = result.reason;
+    flashHint('String cancelled. ' + result.reason + '.', 2100);
+  } else if (handPreview) {
+    previewFeedback = ({
+      [Gesture.TRACKING_GAP]: 'Hold both pinches. Recovering endpoints',
+      [Gesture.COMMIT_PENDING]: 'Release detected. Confirming',
+      [Gesture.TWO_HAND_PREVIEW]: handPreview.armed ? 'Both endpoints acquired. Release to place' : 'Second endpoint acquired. Stretch'
+    })[handPreview.phase];
+  } else {
+    const first = actors.find(actor => actor.pinch && actor.st.phase === Gesture.FIRST_PINCH);
+    if (first) previewFeedback = now - first.st.pinchAt <= ENDPOINT_WINDOW_MS
+      ? 'First endpoint acquired. Pinch the other hand' : 'Other endpoint timed out. Release and pinch again';
+  }
   if (result.settled) {
     for (const actor of actors) {
       if (result.settled.includes(actor.id)) actor.st.phase = Gesture.COMMIT_PENDING;
     }
   }
   if (!actors.length) lastHandAction = handsPaused ? 'Hand input paused' : 'Waiting for a stable, open hand';
+  const movingStrings = new Set(actors.map(actor => actor.st.grab?.s));
+  movingStrings.add(pointerDraw?.grab?.s);
   for (const actor of actors) {
     const { tr, st, released } = actor;
+    const sampled = st.sampleAt !== tr.lastSeen;
+    st.sampleAt = tr.lastSeen;
     if (tr.pinch || tr.closing || tr.fistCandidate || released) st.contacts.clear();
     if (tr.pinch || tr.closing || released) {
       lastHandAction = 'Pinch or release suppressed';
+      if (sampled && diagnosing()) logHandEvent('blocked', { hand: tr.id, reason: lastHandAction });
       st.hold = null;
       st.deleteLatched = false;
       continue;
     }
     if (!tr.fistCandidate) st.deleteLatched = false;
-    const target = tr.fist && !st.deleteLatched ? nearestString(tr.palm, clamp(.58 * tr.size, 24, 54))?.s : null;
+    const target = !guide && tr.fist && !st.deleteLatched ? nearestString(tr.palm, clamp(.58 * tr.size, 24, 54))?.s : null;
     if (tr.fresh || !target) st.hold = advanceDelete(st.hold, target?.id, tr.lastSeen, CFG.fistHoldMs);
     actor.fistProg = st.hold?.progress ?? 0;
     if (target && actor.fistProg >= 1) {
@@ -589,9 +854,12 @@ function updateHands(now) {
       st.deleteLatched = true;
     }
     st.phase = target ? Gesture.DELETE_CONFIRM : Gesture.IDLE;
-    if (tr.fistCandidate) lastHandAction = 'Fist suppressed';
-    else if (tr.fresh && handStrum(actor)) {
-      st.phase = Gesture.STRUM;
+    if (tr.fistCandidate) {
+      lastHandAction = 'Fist suppressed';
+      if (sampled && diagnosing()) logHandEvent('blocked', { hand: tr.id, reason: lastHandAction });
+    } else if (sampled && (!guide || guide.phase === 'practice')) {
+      if (!tr.fresh) st.contacts.clear();
+      if (handStrum(actor, movingStrings)) st.phase = Gesture.STRUM;
     }
   }
   for (const track of hands.values()) track.fresh = false;
@@ -616,16 +884,20 @@ stage.addEventListener('pointerdown', event => {
   stage.dataset.input = 'pointer';
   const pointer = pointerState(event);
   const point = { x: event.clientX, y: event.clientY };
-  Object.assign(pointer, point, { down: true, at: event.timeStamp, interaction: mode });
+  const interaction = pointer.type === 'mouse' ? 'draw' : mode;
+  Object.assign(pointer, point, { down: true, at: event.timeStamp, interaction });
   try { stage.setPointerCapture(event.pointerId); } catch { /* An ended pointer no longer supports capture. */ }
   if (Audio.context?.state !== 'running') void startAudio();
-  if (mode !== 'draw' || pointerDraw) return;
-  const grab = beginGrip(point, pointer.type === 'mouse' ? R_MOUSE : R_TOUCH);
+  if (interaction !== 'draw' || pointerDraw) return;
+  const grab = event.altKey && pointer.type === 'mouse' ? null : beginGrip(point, pointer.type === 'mouse' ? R_MOUSE : R_TOUCH);
+  selection = grab ? { id: grab.s.id, which: grab.which } : null;
+  hoverGrip = null;
   pointerDraw = { id: event.pointerId, grab, A: point, B: point, heldSince: performance.now(), deleted: false };
 });
 function movePointer(event, pointer) {
   const point = { x: event.clientX, y: event.clientY };
   const session = pointerDraw?.id === event.pointerId ? pointerDraw : null;
+  if (pointer.type === 'mouse' && !pointer.down) hoverGrip = event.altKey ? null : hitTest(point, R_MOUSE);
   if (session && !session.deleted) {
     session.B = point;
     if (session.grab) moveGrip(point, session.grab);
@@ -662,8 +934,10 @@ addEventListener('blur', () => {
   if (pointerDraw?.grab) endGrip(pointerDraw);
   pointerDraw = null;
   ptrs.clear();
+  hoverGrip = null;
 });
 stage.addEventListener('pointerleave', event => {
+  if (event.pointerType === 'mouse') hoverGrip = null;
   if (!ptrs.get(event.pointerId)?.down) ptrs.delete(event.pointerId);
 });
 stage.addEventListener('contextmenu', event => {
@@ -684,7 +958,7 @@ function updateTouchHold(now) {
 /* ============================== update ============================== */
 function update(dt, T) {
   effects.step(dt, T, quality.particles, reducedMotion.matches);
-  strings.forEach(s => {
+  for (const s of guide?.practice ? [...strings, guide.practice] : strings) {
     s.alpha = reducedMotion.matches ? (s.dying ? 0 : 1) : clamp(s.alpha + (s.dying ? -dt * 3 : dt * 4), 0, 1);
     s.flash = Math.max(0, s.flash - dt * 2.5);
     let kept = 0;
@@ -696,7 +970,7 @@ function update(dt, T) {
       s.plucks[kept++] = p;
     }
     s.plucks.length = kept;
-  });
+  }
   strings = strings.filter(s => !(s.dying && s.alpha <= 0));
   for (let i = labels.length - 1; i >= 0; i--) if (T - labels[i].t0 > 1) labels.splice(i, 1);
 }
@@ -715,11 +989,11 @@ function tickPath(a, L, ux, uy, nx, ny) {
   }
   return path;
 }
-function drawNode(p, nx, ny, col, hot) {
+function drawNode(p, nx, ny, col, hot, strength = 1) {
   ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 1.5;
   line({ x: p.x - nx * 8, y: p.y - ny * 8 }, { x: p.x + nx * 8, y: p.y + ny * 8 });
   ctx.beginPath(); ctx.arc(p.x, p.y, CFG.nodeR, 0, TAU); ctx.fillStyle = rgba(col, .85); ctx.fill(); ctx.stroke();
-  if (hot) { ctx.beginPath(); ctx.arc(p.x, p.y, CFG.nodeR + 5, 0, TAU); ctx.strokeStyle = '#ff9d42'; ctx.lineWidth = 2; ctx.stroke(); }
+  if (hot) { ctx.beginPath(); ctx.arc(p.x, p.y, CFG.nodeR + 5, 0, TAU); ctx.strokeStyle = rgba('#ff9d42', strength); ctx.lineWidth = 1.5; ctx.stroke(); }
 }
 const basisBySegments = new Map();
 const coefficients = new Float64Array(5);
@@ -742,8 +1016,8 @@ function wavePath(s, T, basis, segments, nx, ny, length) {
   ctx.lineTo(s.b.x, s.b.y);
 }
 
-function drawWave(s, T, col, L, nx, ny) {
-  const segments = clamp(Math.ceil(L / 112) * 12, 36, quality.segments);
+function drawWave(s, T, col, L, nx, ny, crowded) {
+  const segments = clamp(Math.ceil(L / 112) * 12, 36, crowded ? Math.min(48, quality.segments) : quality.segments);
   let basis = basisBySegments.get(segments);
   if (!basis) {
     basis = Array.from({ length: 5 }, (_, k) =>
@@ -751,85 +1025,108 @@ function drawWave(s, T, col, L, nx, ny) {
     basisBySegments.set(segments, basis);
   }
   ctx.globalCompositeOperation = 'lighter'; ctx.lineJoin = 'round';
-  for (let i = 4 - quality.trails; i < 4; i++) {
+  for (let i = crowded ? 3 : 4 - quality.trails; i < 4; i++) {
     ctx.strokeStyle = rgba(col, .1 + i * .06); ctx.lineWidth = 1.4;
     wavePath(s, T - ghostOffsets[i], basis, segments, nx, ny, L);
     ctx.stroke();
   }
   wavePath(s, T, basis, segments, nx, ny, L);
   const glow = set.glow, k = clamp(s.amp / 20, .25, 1);
-  if (quality.scattering) {
+  if (quality.scattering && !crowded && glow) {
     ctx.strokeStyle = rgba(col, .055 * glow * k); ctx.lineWidth = 18; ctx.stroke();
   }
-  ctx.strokeStyle = rgba(col, .14 * glow * k); ctx.lineWidth = 11; ctx.stroke();
-  ctx.strokeStyle = rgba(col, .3 * glow * k); ctx.lineWidth = 5; ctx.stroke();
+  if (!crowded && glow) {
+    ctx.strokeStyle = rgba(col, .085 * glow * k); ctx.lineWidth = 15; ctx.stroke();
+  }
+  if (glow) {
+    ctx.strokeStyle = rgba(col, (crowded ? .15 : .25) * glow * k); ctx.lineWidth = 6; ctx.stroke();
+  }
   if (s.gradient?.a !== s.a || s.gradient?.b !== s.b || s.gradient?.col !== col) {
     const fill = ctx.createLinearGradient(s.a.x, s.a.y, s.b.x, s.b.y);
-    fill.addColorStop(0, col); fill.addColorStop(.5, '#ffffff'); fill.addColorStop(1, col);
+    fill.addColorStop(0, col); fill.addColorStop(.25, '#f0f4ff'); fill.addColorStop(.75, '#f0f4ff'); fill.addColorStop(1, col);
     s.gradient = { a: s.a, b: s.b, col, fill };
   }
-  ctx.strokeStyle = s.gradient.fill; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.strokeStyle = s.gradient.fill; ctx.lineWidth = 1.8; ctx.stroke();
   const newest = s.plucks.at(-1), age = T - newest.t0;
   if (age < .44 && quality.trails > 1) {
     const front = energyFronts(newest.u, age);
     const strength = Math.min(1, newest.amp / 24) * (1 - age / .44);
-    ctx.fillStyle = rgba(col, strength * .72);
+    ctx.fillStyle = rgba(col, strength * .8);
     ctx.beginPath();
     for (const u of [front.left, front.right]) {
       const y = waveOffset(coefficients, u);
       const x = s.a.x + (s.b.x - s.a.x) * u + nx * y;
       const py = s.a.y + (s.b.y - s.a.y) * u + ny * y;
-      ctx.moveTo(x + 3, py); ctx.arc(x, py, 3, 0, TAU);
+      ctx.moveTo(x + 4, py); ctx.arc(x, py, 4, 0, TAU);
     }
     ctx.fill();
-    ctx.strokeStyle = rgba(col, Math.max(front.leftEnd, front.rightEnd) * strength * .65);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    if (front.leftEnd) ctx.arc(s.a.x, s.a.y, 11 + age * 18, 0, TAU);
-    if (front.rightEnd) {
-      const r = 11 + age * 18;
-      ctx.moveTo(s.b.x + r, s.b.y); ctx.arc(s.b.x, s.b.y, r, 0, TAU);
+    for (const [endpoint, energy] of [[s.a, front.leftEnd], [s.b, front.rightEnd]]) {
+      if (!energy) continue;
+      ctx.strokeStyle = rgba(col, energy * strength * .85);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(endpoint.x, endpoint.y, 10 + age * 20, 0, TAU);
+      ctx.stroke();
     }
-    ctx.stroke();
   }
   ctx.globalCompositeOperation = 'source-over';
 }
-function drawString(s, T, hot) {
+function drawString(s, T, target, idleOpacity, crowded) {
   const L = lenOf(s) || 1, ux = (s.b.x - s.a.x) / L, uy = (s.b.y - s.a.y) / L, nx = -uy, ny = ux;
   const col = pal()[s.ci % pal().length], vib = s.plucks.length > 0;
-  ctx.save(); ctx.globalAlpha = s.alpha; ctx.lineCap = 'round';
-  ctx.globalCompositeOperation = 'lighter'; ctx.strokeStyle = rgba(col, (.1 + s.flash * .25) * set.glow); ctx.lineWidth = 7; line(s.a, s.b);
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.strokeStyle = `rgba(255,255,255,${vib ? .4 : .92})`; ctx.lineWidth = 1.5; line(s.a, s.b);
-  if (s.ticks?.a !== s.a || s.ticks?.b !== s.b) s.ticks = { a: s.a, b: s.b, path: tickPath(s.a, L, ux, uy, nx, ny) };
-  ctx.strokeStyle = vib ? 'rgba(255,255,255,.5)' : 'rgba(255,255,255,.75)';
-  ctx.lineWidth = 1; ctx.stroke(s.ticks.path);
-  if (vib) drawWave(s, T, col, L, nx, ny);
-  drawNode(s.a, nx, ny, col, hot); drawNode(s.b, nx, ny, col, hot);
+  const pulse = vib ? Math.max(s.flash * 2, s.amp / (crowded ? 18 : 10)) : s.flash * 2;
+  const prominence = target ? 1 : idleOpacity + (1 - idleOpacity) * Math.min(1, pulse);
+  ctx.save(); ctx.globalAlpha = s.alpha * prominence; ctx.lineCap = 'round';
+  if (!vib && (target || s.flash > .02)) {
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = rgba(col, (.08 + s.flash * .23) * set.glow);
+    ctx.lineWidth = 7; line(s.a, s.b);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.strokeStyle = rgba('#e4edff', vib ? .15 : target ? .96 : .8); ctx.lineWidth = 1.25; line(s.a, s.b);
+  if (target || (vib ? !crowded : idleOpacity > .67)) {
+    if (s.ticks?.a !== s.a || s.ticks?.b !== s.b) s.ticks = { a: s.a, b: s.b, path: tickPath(s.a, L, ux, uy, nx, ny) };
+    ctx.strokeStyle = rgba('#e4edff', vib ? .23 : target ? .75 : .52);
+    ctx.lineWidth = 1; ctx.stroke(s.ticks.path);
+  }
+  if (vib) drawWave(s, T, col, L, nx, ny, crowded);
+  drawNode(s.a, nx, ny, col, target === 'a' || target === 'body');
+  drawNode(s.b, nx, ny, col, target === 'b' || target === 'body');
   ctx.restore();
 }
 function pill(x, y, txt) {
-  ctx.font = '500 12px "IBM Plex Mono",ui-monospace,monospace'; const w = ctx.measureText(txt).width + 16;
+  ctx.font = '500 12px "IBM Plex Mono",ui-monospace,monospace'; const w = Math.min(W - 16, ctx.measureText(txt).width + 16);
   const px = clamp(x - w / 2, 8, W - w - 8), py = clamp(y, 8, H - 30);
   ctx.fillStyle = 'rgba(8,10,18,.82)'; ctx.strokeStyle = 'rgba(255,255,255,.22)'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.roundRect ? ctx.roundRect(px, py, w, 22, 6) : ctx.rect(px, py, w, 22); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#e9edf7'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(txt, px + 8, py + 11);
+  ctx.fillStyle = '#e9edf7'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(txt, px + 8, py + 11, w - 16);
 }
 function stringInfo(a, b) { const L = dist(a, b), t = tune(L); return `${noteName(t.midi)} · ${Math.round(t.frequency)} Hz · ${Math.round(L)} px`; }
-function drawHand(track, actor, now) {
-  const alpha = track.visible ? (track.precise ? 1 : .5) : .6 * clamp(1 - (now - track.lastSeen) / 125, 0, 1);
-  if (alpha <= 0 || (!set.skeleton && !dbg && !actor)) return;
+function drawHand(track, actor) {
+  if (!track.visible || (!set.skeleton && !dbg && !actor)) return;
   ctx.save();
-  ctx.globalAlpha = alpha;
+  ctx.globalAlpha = track.precise ? 1 : .65;
   if (set.skeleton || dbg) {
-    const amount = clamp((now - track.lastSeen) / 16, 0, 1);
-    const lm = dbg && rawLandmarks ? track.raw : !track.precise ? track.renderLm : amount >= 1 || reducedMotion.matches ? track.lm
-      : track.lm.map((p, i) => ({ x: track.prev[i].x + (p.x - track.prev[i].x) * amount, y: track.prev[i].y + (p.y - track.prev[i].y) * amount }));
+    const lm = dbg && rawLandmarks && track.precise ? track.lm : track.raw;
     const r = clamp(track.size * .035, 3, 6);
     ctx.lineCap = 'round'; ctx.strokeStyle = '#22c55e'; ctx.lineWidth = clamp(track.size * .025, 2, 4); ctx.beginPath();
     CONN.forEach(([i, j]) => { ctx.moveTo(lm[i].x, lm[i].y); ctx.lineTo(lm[j].x, lm[j].y); }); ctx.stroke();
     ctx.fillStyle = '#ef4444'; lm.forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, TAU); ctx.fill(); });
     [4, 8].forEach(i => { ctx.beginPath(); ctx.arc(lm[i].x, lm[i].y, r + 4, 0, TAU); ctx.strokeStyle = actor?.pinch ? '#ff9d42' : '#ffffff'; ctx.lineWidth = 1.6; ctx.stroke(); });
+  }
+  if (dbg) {
+    ctx.globalAlpha = 1;
+    for (const index of [4, 8]) {
+      const raw = track.raw[index];
+      if (track.precise) {
+        const filtered = track.lm[index];
+        ctx.strokeStyle = '#ff4fd8'; ctx.lineWidth = 1;
+        line(raw, filtered);
+        ctx.beginPath(); ctx.arc(filtered.x, filtered.y, 9, 0, TAU); ctx.stroke();
+      }
+      ctx.fillStyle = '#38e8ff';
+      ctx.beginPath(); ctx.arc(raw.x, raw.y, 3, 0, TAU); ctx.fill();
+    }
   }
   if (actor?.pinch) { ctx.beginPath(); ctx.arc(actor.pt.x, actor.pt.y, 12, 0, TAU); ctx.strokeStyle = '#ff9d42'; ctx.lineWidth = 2; ctx.stroke(); }
   if (actor?.fistProg > .02) {
@@ -846,17 +1143,26 @@ function drawDebug(actors) {
     `${cameraInfo} · Canvas ${W}×${H} @${DPR}×`,
     `Cover x ${cover.x.toFixed(0)}, y ${cover.y.toFixed(0)} · ${cover.w.toFixed(0)}×${cover.h.toFixed(0)} · ${set.mirror ? 'mirrored' : 'unmirrored'}`,
     `${quality.name} · Render ${fps.toFixed(0)} FPS · slow frames ${droppedFrames}`,
-    `Inference ${inferenceFps.toFixed(1)} Hz / ${detMs.toFixed(1)} ms`,
-    `${rawLandmarks ? 'Raw' : 'Filtered'} joints (R) · ${tracker.reason}`,
+    `Detection ${synthetic ? 'synthetic' : performance.now() - lastDetectionAt < 500 ? inferenceFps.toFixed(1) + ' FPS' : 'idle'} / ${detMs.toFixed(1)} ms · ${tracker.detected} poses`,
+    `${rawLandmarks ? 'Filtered' : 'Observed'} skeleton (R) · cyan raw / pink filtered T + I`,
+    tracker.reason,
     ...[...hands.values()].filter(track => track.visible).map(track => {
       const phase = actors.find(actor => actor.tr === track)?.st.phase ?? 'UNQUALIFIED';
       const score = Number.isFinite(track.handedScore) ? track.handedScore.toFixed(2) : '–';
-      return `#${track.id}.${track.generation} ${track.handed ?? '?'} side ${score} · pinch ${track.ratio.toFixed(2)} · ${phase}`;
+      return `#${track.id}.${track.generation} ${track.handed ?? '?'} handedness ${score} · pinch ${track.ratio.toFixed(2)} / ${set.sensitivity.toFixed(2)} · ${phase}`;
     }),
+    previewFeedback,
     lastHandAction,
+    ...handLog.filter(event => event.type === 'crossing' || event.type === 'note').slice(-2).map(event =>
+      event.type === 'note' ? `String ${event.string} · ${event.scheduled ? 'Note scheduled' : 'Audio unavailable'}`
+        : `String ${event.string} · ${event.speed == null ? 'Speed unavailable' : Math.round(event.speed) + ' px/s'} · ${event.reason}`),
     `Voices ${Audio.voiceCount} · audio buffer ${Number.isFinite(latency) ? Math.round(latency * 1000) + ' ms est.' : 'unavailable'}`
   ];
-  const y = H - 56 - lines.length * 17;
+  let bottom = H - 56;
+  for (const control of [$('#lesson'), $('#hint')]) {
+    if (!control.hidden && !control.classList.contains('off')) bottom = Math.min(bottom, control.getBoundingClientRect().top - 12);
+  }
+  const y = bottom - lines.length * 17;
   ctx.fillStyle = 'rgba(5,6,11,.88)'; ctx.fillRect(8, y - 6, Math.min(W - 16, 525), lines.length * 17 + 12);
   ctx.font = '12px "IBM Plex Mono",monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top'; ctx.fillStyle = '#8dff6a';
   lines.forEach((line, i) => ctx.fillText(line, 14, y + 17 * i, W - 30));
@@ -866,17 +1172,33 @@ function render(actors, T) {
   if (camOn && cam.readyState >= 2 && cam.videoWidth) {
     ctx.save();
     if (set.mirror) { ctx.translate(W, 0); ctx.scale(-1, 1); }
-    ctx.drawImage(cam, cover.x, cover.y, cover.w, cover.h); ctx.restore();
+    const matched = T * 1000 - observedFrameAt <= 180;
+    ctx.drawImage(matched ? cameraFrame : cam, cover.x, cover.y, cover.w, cover.h); ctx.restore();
     ctx.fillStyle = 'rgba(5,6,11,.38)'; ctx.fillRect(0, 0, W, H);
   } else {
     ctx.fillStyle = background; ctx.fillRect(0, 0, W, H);
   }
-  const grabbed = new Set();
-  for (const { st } of actors) if (st.grab) grabbed.add(st.grab.s);
-  if (pointerDraw?.grab && !pointerDraw.deleted) grabbed.add(pointerDraw.grab.s);
-  const target = lessonStep === 'play' ? strings.find(s => !s.dying) : null;
-  strings.forEach(s => drawString(s, T, grabbed.has(s) || s === target));
-  grabbed.forEach(s => { if (!s.dying) pill((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2 - 30, stringInfo(s.a, s.b)); });
+  const targets = new Map();
+  const hover = hoverGrip && strings.includes(hoverGrip.s) && !hoverGrip.s.dying ? hoverGrip : null;
+  const current = hover?.s ?? strings.find(s => s.id === selection?.id && !s.dying);
+  if (current) targets.set(current, hover?.which ?? selection?.which ?? 'body');
+  if (lessonStep === 'play') targets.set(strings.find(s => !s.dying), 'body');
+  for (const { st } of actors) if (st.grab) targets.set(st.grab.s, st.grab.which);
+  if (pointerDraw?.grab && !pointerDraw.deleted) targets.set(pointerDraw.grab.s, pointerDraw.grab.which);
+  const count = live().length;
+  const idleOpacity = clamp(1 - Math.max(0, count - 4) * .075 - (camOn ? .15 : 0), .42, 1);
+  const crowded = strings.reduce((sum, s) => sum + Number(!s.dying && s.plucks.length > 0), 0) >= 7;
+  for (const s of strings) if (!targets.has(s) && !s.plucks.length) drawString(s, T, null, idleOpacity, crowded);
+  for (const s of strings) if (targets.has(s) || s.plucks.length) drawString(s, T, targets.get(s), idleOpacity, crowded);
+  if (guide?.practice) {
+    drawString(guide.practice, T, 'body', 1, false);
+    pill(W * .5, H * .53 - 34, 'Practice string');
+  }
+  const grip = pointerDraw?.grab ?? actors.find(({ st }) => st.grab)?.st.grab;
+  if (grip && !grip.s.dying) {
+    const { a, b } = grip.s;
+    pill((a.x + b.x) / 2, (a.y + b.y) / 2 - 30, stringInfo(a, b));
+  }
   /* preview of the string being stretched */
   const preview = handPreview?.last ?? (pointerDraw && !pointerDraw.grab && dist(pointerDraw.A, pointerDraw.B) >= 8 ? pointerDraw : null);
   if (preview) {
@@ -885,13 +1207,21 @@ function render(actors, T) {
     drawTicks(A, B, L, ux, uy, -uy, ux, .7);
     drawNode(A, -uy, ux, pal()[nextCol % pal().length], true); drawNode(B, -uy, ux, pal()[nextCol % pal().length], true);
     ctx.restore(); pill((A.x + B.x) / 2, (A.y + B.y) / 2 - 30, stringInfo(A, B));
+    if (handPreview) pill((A.x + B.x) / 2, (A.y + B.y) / 2 + 15, previewFeedback);
+  } else if (!pointerDraw) {
+    const first = actors.find(actor => actor.pinch && actor.st.phase === Gesture.FIRST_PINCH);
+    if (first) pill(first.pt.x, first.pt.y - 39, previewFeedback);
   }
-  effects.draw(ctx, T, quality.scattering);
-  labels.forEach(l => {
+  effects.draw(ctx, T, quality.scattering && !crowded, crowded ? .66 : 1);
+  const activeLabels = count > 6 && labels.length ? [labels.reduce((latest, label) => label.t0 >= latest.t0 ? label : latest)] : labels;
+  activeLabels.forEach(l => {
     const k = clamp((T - l.t0) / 1, 0, 1); ctx.globalAlpha = 1 - k; ctx.font = '500 13px "IBM Plex Mono",ui-monospace,monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillStyle = '#fff'; ctx.fillText(l.txt, l.x, l.y - 18 - (reducedMotion.matches ? 0 : 26 * k)); ctx.globalAlpha = 1;
   });
-  for (const track of hands.values()) drawHand(track, actors.find(actor => actor.tr === track), T * 1000);
+  for (const track of hands.values()) drawHand(track, actors.find(actor => actor.tr === track));
+  if (T * 1000 - tracker.lastResult < 100) {
+    for (const pose of tracker.overlappingPoses) drawHand(pose, null);
+  }
   if (dbg) drawDebug(actors);
 }
 
@@ -908,6 +1238,7 @@ function hintTick(now, handCount) {
   let txt = '';
   const tracking = camOn && landmarker;
   if (introOpen) txt = '';
+  else if (guide) txt = guide.warning || (guide.phase === 'complete' ? 'Calibrated. Your settings are saved.' : $('#guidedStatus').textContent);
   else if (now < hintUntil) txt = hintMsg;
   else if (lessonStep && lessonStep !== 'done') txt = '';
   else if (tracking) {
@@ -918,7 +1249,6 @@ function hintTick(now, handCount) {
     else { if (!fistShownAt) fistShownAt = now; if (now - fistShownAt < 7000) txt = 'Hold a closed fist over a string to remove it'; }
   } else if (made === 0) txt = coarsePointer.matches ? 'Drag to stretch. Switch to Pluck to strum. Hold a string to remove it.' : 'Drag to stretch a string. Move across one to pluck it. Right-click removes';
   if (txt !== lastHint) { lastHint = txt; const h = $('#hint'); if (txt) h.textContent = txt; h.classList.toggle('off', !txt); }
-  if (tracking) setStatus(handsPaused ? 'Hands paused' : 'Hands: ' + handCount, handsPaused ? '' : 'on');
 }
 
 /* ============================== recording ============================== */
@@ -965,9 +1295,10 @@ async function toggleRec() {
   try {
     const ready = await Audio.init();
     const source = Audio.dest?.stream.getAudioTracks()[0];
-    if (!ready || !source) throw new Error('No audio recording tap');
+    if (!ready || source?.readyState !== 'live' || !source.enabled) throw new Error('No audio recording tap');
     const sourceVideo = prepareVideo(stage, set.format);
-    session = { ...sourceVideo, chunks: [], bytes: 0, save: true };
+    session = { ...sourceVideo, chunks: [], bytes: 0, save: true, peak: 0,
+      signal: new Float32Array(Audio.meter.fftSize) };
     if (!sourceVideo.track) throw new Error('No canvas video track');
     const recordedAudio = source.clone();
     session.tracks.push(recordedAudio);
@@ -990,7 +1321,9 @@ async function toggleRec() {
       resetRecording(session);
       if (session.save && session.chunks.length) {
         saveBlob(new Blob(session.chunks, { type: recorder.mimeType || session.chunks[0].type }), session.portrait);
-        flashHint('Recording saved locally.', 2400);
+        const message = session.peak >= .001 ? 'Recording saved locally.'
+          : set.vol === 0 ? 'Recording saved with volume muted.' : 'Recording saved. No instrument signal detected.';
+        flashHint(message, 4000);
       } else if (session.save) flashHint('No frames were recorded. Try a longer take.', 4000);
       session.chunks.length = 0;
     };
@@ -1079,12 +1412,19 @@ async function startAudio() {
   const audioState = $('#audioState');
   if (Audio.context?.state !== 'running') audioState.textContent = 'Audio starting';
   const ok = await Audio.init();
-  audioState.textContent = ok ? Audio.fallback ? 'Audio fallback' : 'Audio ready' : 'Audio unavailable';
+  if (ok) audioRetryShown = false;
+  if (ok) syncAudioStatus();
+  else audioState.textContent = 'Audio unavailable';
   if (!ok) {
     flashHint('Audio could not start. Click the stage to retry.', 4500);
     if (introOpen) $('#introNote').textContent = 'Audio could not start. You can still enter and retry.';
   }
   return ok;
+}
+function syncAudioStatus() {
+  if (Audio.context?.state === 'running') {
+    $('#audioState').textContent = set.vol === 0 ? 'Volume muted' : Audio.fallback ? 'Audio fallback' : 'Audio ready';
+  }
 }
 $('#goCam').addEventListener('click', async () => {
   void startAudio();
@@ -1095,6 +1435,10 @@ $('#goCam').addEventListener('click', async () => {
 $('#goPtr').addEventListener('click', () => {
   void startAudio();
   if (cameraOpening) stopCamera();
+  if (!camOn) {
+    setStatus('Pointer mode');
+    hintUntil = 0;
+  }
   enableMidiIfWanted();
   enterStage();
 });
@@ -1155,6 +1499,7 @@ function cancelHandActions() {
 }
 function toggleHands() {
   handsPaused = !handsPaused;
+  if (handsPaused) finishGuide('Hand input paused. Resume it before starting a guided test.');
   cancelHandActions();
   handsButton.setAttribute('aria-pressed', String(handsPaused));
   handsButton.textContent = handsPaused ? 'Resume hand input' : 'Pause hand input';
@@ -1163,6 +1508,22 @@ function toggleHands() {
 handsButton.addEventListener('click', toggleHands);
 $('#sampleOpen').addEventListener('click', () => { void samplePose('open'); });
 $('#samplePinch').addEventListener('click', () => { void samplePose('pinch'); });
+$('#guidedHands').addEventListener('click', startGuidedHands);
+$('#exportHands').addEventListener('click', exportHandDiagnostics);
+$('#resetHands').addEventListener('click', () => {
+  if (calibration) return;
+  finishGuide('Guided test stopped.');
+  openSample = null;
+  $('#samplePinch').disabled = true;
+  for (const [key, id] of [['sensitivity', 'sPinch'], ['smoothing', 'sSmooth'], ['pluckSpeed', 'sPluck']]) {
+    set[key] = DEF[key];
+    $('#' + id).value = DEF[key];
+  }
+  $('#guidedStatus').textContent = 'Hand calibration defaults restored.';
+  $('#calibrationStatus').textContent = 'Use one hand. Hold your thumb and index apart to start.';
+  cancelHandActions();
+  save();
+});
 
 const layoutPicker = $('#layoutSelect');
 function refreshLayouts(selected = '') {
@@ -1261,7 +1622,10 @@ const syncers = [
   bind('#sTimbre', 'timbre', null, () => { Audio.timbre = set.timbre; }),
   bind('#sEngine', 'engine', null, () => { Audio.engine = set.engine; }),
   bind('#sPinch', 'sensitivity', Number), bind('#sSmooth', 'smoothing', Number), bind('#sPluck', 'pluckSpeed', Number),
-  bind('#sRev', 'reverb', Number, () => Audio.setReverb(set.reverb)), bind('#sVol', 'vol', Number, () => Audio.setVol(set.vol)),
+  bind('#sRev', 'reverb', Number, () => Audio.setReverb(set.reverb)), bind('#sVol', 'vol', Number, () => {
+    Audio.setVol(set.vol);
+    syncAudioStatus();
+  }),
   bind('#sGlow', 'glow', Number), bind('#sSpark', 'sparks', Number), bind('#sTheme', 'theme'), bind('#sSkel', 'skeleton'),
   bind('#sQuality', 'quality', null, applyQuality), bind('#sFormat', 'format', null, updateFrameGuide),
   bind('#sMirror', 'mirror', null, () => { refreshCover(); cancelHandActions(); }),
@@ -1283,14 +1647,19 @@ addEventListener('keydown', e => {
   if (e.target === stage && k.length === 1 && noteKey >= 0 && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
     stage.dataset.input = 'keyboard';
     const s = live()[noteKey];
-    if (s) { e.preventDefault(); if (Audio.context?.state !== 'running') void startAudio(); pluckString(s, .44, .58); }
+    if (s) {
+      e.preventDefault();
+      const resumeKey = Audio.context?.state !== 'running';
+      if (resumeKey) void startAudio();
+      pluckString(s, .44, .58, { resumeKey });
+    }
   } else if ((k === 'z') && !e.shiftKey) { e.preventDefault(); undo(); }
   else if (k === 'c' && !e.metaKey && !e.ctrlKey) $('#bClear').click();
   else if (k === 'd') dbg = !dbg;
   else if (k === 'r' && dbg && !e.metaKey && !e.ctrlKey) rawLandmarks = !rawLandmarks;
   else if (k === 'p' && !e.metaKey && !e.ctrlKey && !e.repeat) toggleHands();
   else if (k === 'delete' || k === 'backspace') {
-    e.preventDefault(); let tgt = null;
+    e.preventDefault(); let tgt = strings.find(s => s.id === selection?.id && !s.dying);
     ptrs.forEach(p => { if (!tgt) { const h = nearestString(p, 60); if (h) tgt = h.s; } });
     if (!tgt) { const l = live(); tgt = l[l.length - 1]; }
     if (tgt) removeString(tgt);
@@ -1341,8 +1710,12 @@ function resize() {
     if (pointerDraw?.grab) endGrip(pointerDraw);
     pointerDraw = null;
     ptrs.clear();
-    tracker.clear();
-    handCooldowns.clear();
+    cancelHandActions();
+    if (guide) {
+      guide.practice = null;
+      guide.speeds.length = 0;
+      guideStep('open');
+    }
     for (const s of strings) {
       s.ticks = null;
       for (const p of [s.a, s.b]) { p.x *= W / ow; p.y *= H / oh; }
@@ -1367,6 +1740,10 @@ function frame(now) {
   const T = now / 1000;
   tracker.expire(now);
   trackFrame(now);
+  if (camOn && landmarker && Number.isFinite(lastDetectionAt)) {
+    const status = handsPaused ? 'Hands paused' : 'Hands: ' + (now - lastDetectionAt <= 180 ? tracker.detected : 0);
+    if ($('#statusTxt').textContent !== status) setStatus(status, handsPaused ? '' : 'on');
+  }
   monitorCamera(now);
   const actors = introOpen ? [] : updateHands(now);
   updateTouchHold(now);
@@ -1377,7 +1754,11 @@ function frame(now) {
   }
   visualNotes.length = kept;
   update(dt, T); render(actors, T); hintTick(now, actors.length);
-  if (recording?.recorder.state === 'recording') recording.capture(now);
+  if (recording?.recorder.state === 'recording') {
+    Audio.meter.getFloatTimeDomainData(recording.signal);
+    recording.peak = Math.max(recording.peak, signalPeak(recording.signal));
+    recording.capture(now);
+  }
   requestAnimationFrame(frame);
 }
 resize(); load(); refreshCover(); updateFrameGuide(); applyQuality(); refreshLayouts();
@@ -1407,7 +1788,9 @@ window.__airStrings = {
   stats: () => ({
     plucks, made, hands: [...hands.values()].filter(track => track.visible).length, sparks: effects.particles.length,
     preview: handPreview?.phase, previewArmed: handPreview?.armed, lastPluck, voices: Audio.voiceCount,
-    handsPaused, lastHandAction, quality: quality.name, mirrored: set.mirror, lesson: lessonStep,
+    selection: selection?.id, hoverTarget: hoverGrip?.which, stageCount: strings.length, rings: effects.rings.length,
+    handsPaused, lastHandAction, previewFeedback, detected: tracker.detected, guidedPhase: guide?.phase,
+    quality: quality.name, mirrored: set.mirror, lesson: lessonStep,
     audio: Audio.context?.state === 'running' ? (Audio.node ? 'worklet' : Audio.fallback ? 'fallback' : 'starting') : 'off'
   })
 };

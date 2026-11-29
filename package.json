@@ -1,14 +1,19 @@
 {
   "name": "airstringsstudio",
   "private": true,
-  "version": "0.2.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "Low-latency browser-based gesture-controlled string instrument",
   "scripts": {
     "test": "node --test",
     "dev": "node scripts/dev-server.mjs",
-    "check": "node --check src/main.js && node --check src/pitch.js && node --check src/tracking.js && node --check src/gestures.js && node --check src/physics.js && node --check src/stage-effects.js && node --check src/calibration.js && node --check src/recording.js && node --check src/studio-state.js && node --check src/audio/audio-engine.js && node --check src/audio/karplus-processor.js && node --check src/audio/timbre.js && node --check scripts/browser-smoke.mjs && node --check scripts/audio-comparison.mjs && node --check scripts/dev-server.mjs",
+    "check": "node --check src/main.js && node --check src/pitch.js && node --check src/tracking.js && node --check src/gestures.js && node --check src/physics.js && node --check src/stage-effects.js && node --check src/calibration.js && node --check src/recording.js && node --check src/studio-state.js && node --check src/audio/audio-engine.js && node --check src/audio/karplus-processor.js && node --check src/audio/timbre.js && node --check scripts/browser-smoke.mjs && node --check scripts/audio-comparison.mjs && node --check scripts/dev-server.mjs && node --check scripts/neon-reverie.mjs",
     "test:browser": "node scripts/browser-smoke.mjs",
-    "test:audio": "node scripts/audio-comparison.mjs"
+    "test:audio": "node scripts/audio-comparison.mjs",
+    "qa:website": "node scripts/browser-smoke.mjs",
+    "qa:visual": "node scripts/browser-smoke.mjs",
+    "qa:audio": "node scripts/audio-comparison.mjs",
+    "qa:soak": "node scripts/browser-smoke.mjs --soak",
+    "demo:neon-reverie": "node scripts/neon-reverie.mjs"
   }
 }

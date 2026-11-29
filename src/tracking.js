@@ -3,6 +3,7 @@ import { clamp } from './pitch.js';
 const PALM = [0, 5, 9, 13, 17];
 const FINGERS = [[8, 5], [12, 9], [16, 13], [20, 17]];
 const GRACE_MS = 280;
+export const POSE_GAP_MS = 180;
 export const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 export function cameraCover(width, height, videoWidth, videoHeight) {
@@ -116,10 +117,16 @@ export class HandTracker {
   tracks = new Map();
   nextId = 1;
   reason = 'No observation';
+  overlappingPoses = [];
+  lastResult = -Infinity;
+  detected = 0;
 
   clear() {
     this.tracks.clear();
     this.reason = 'No observation';
+    this.overlappingPoses = [];
+    this.lastResult = -Infinity;
+    this.detected = 0;
   }
 
   expire(now) {
@@ -132,6 +139,8 @@ export class HandTracker {
 
   update(result, now, cover, { sensitivity = .32, smoothing = .5 } = {}) {
     this.expire(now);
+    this.lastResult = now;
+    this.overlappingPoses = [];
     const detections = [];
     for (const [index, raw] of (result.landmarks ?? []).slice(0, 2).entries()) {
       if (!raw || raw.length < 21 || !raw.slice(0, 21).every(point => Number.isFinite(point?.x) && Number.isFinite(point?.y))) continue;
@@ -146,10 +155,14 @@ export class HandTracker {
     const tracks = [...this.tracks.values()];
     const size = Math.max(cover.w, cover.h);
     const { best: assignment, ambiguous } = associate(tracks, detections, now, size);
+    this.detected = detections.length;
     this.reason = ambiguous ? 'Overlapping hand assignments' : detections.length ? 'Pose available' : 'Missing or invalid pose';
     if (ambiguous) {
       for (const track of tracks) track.visible = false;
-      return 0;
+      this.overlappingPoses = detections.map(({ pixels, size, handedScore }) => ({
+        visible: true, lastSeen: now, raw: pixels, size, handedScore
+      }));
+      return detections.length;
     }
     const matched = new Set();
     for (let i = 0; i < detections.length; i++) {
@@ -169,7 +182,9 @@ export class HandTracker {
 
   updateTrack(track, detection, now, size, cover, sensitivity, smoothing) {
     const scaleChange = track.size ? Math.abs(Math.log(detection.size / track.size)) : 0;
-    const continuous = track.visible && now - track.lastSeen <= 100 && scaleChange < .46
+    const wasVisible = track.visible;
+    const wasPrecise = track.precise;
+    const continuous = track.filters && now - track.lastSeen <= POSE_GAP_MS && scaleChange < .46
       && dist(track.center, detection.center) < Math.max(.125 * size, track.size * 1.25);
     const seconds = continuous ? clamp((now - track.lastSeen) / 1000, .008, .2) : 1 / 30;
     if (!continuous) {
@@ -177,9 +192,16 @@ export class HandTracker {
       track.pinch = track.opening = track.closing = track.fist = track.neutral = false;
       track.pinchVotes = 0;
       track.openFrames = track.fistFrames = 0;
-      track.filters = Array.from({ length: 21 }, () => [new OneEuro(), new OneEuro()]);
     }
-    const landmarks = track.filters.map(([x, y], i) => projectLandmark({
+    if (!continuous || !wasVisible) track.filters = Array.from({ length: 21 }, () => [new OneEuro(), new OneEuro()]);
+    const raw = detection.pixels;
+    // Compare the distal bone, rather than fingertip travel around the palm.
+    // A swipe may travel quickly when the index joint follows the tip.
+    const tip = { x: raw[8].x - raw[7].x, y: raw[8].y - raw[7].y };
+    const boneChange = continuous ? Math.abs(Math.hypot(tip.x, tip.y) - Math.hypot(track.relativeTip.x, track.relativeTip.y)) : Infinity;
+    track.precise = Boolean(continuous && boneChange <= Math.max(28, .65 * track.size));
+    if (continuous && !wasVisible) track.pinchVotes = 0;
+    const landmarks = continuous && !track.precise ? track.lm : track.filters.map(([x, y], i) => projectLandmark({
       x: x.update(detection.raw[i].x, seconds, smoothing), y: y.update(detection.raw[i].y, seconds, smoothing)
     }, cover));
     const oldCenter = track.center;
@@ -189,16 +211,13 @@ export class HandTracker {
     track.center = detection.center;
     if (!track.handed) track.handed = detection.handed;
     track.handedScore = detection.handedScore;
-    track.prev = continuous ? track.lm : landmarks;
     track.lm = landmarks;
     track.dtDet = seconds;
     track.lastSeen = now;
     track.staleAfter = clamp(seconds * 2300, 88, 140);
     track.visible = true;
-    track.fresh = continuous;
+    track.fresh = Boolean(wasVisible && wasPrecise && track.precise);
 
-    const raw = detection.pixels;
-    const oldRaw = track.raw;
     track.raw = raw;
     const measuredSize = detection.size;
     track.size = continuous ? track.size + .32 * (measuredSize - track.size) : measuredSize;
@@ -207,24 +226,24 @@ export class HandTracker {
     track.fistFrames = track.fistCandidate ? Math.min(3, track.fistFrames + 1) : 0;
     track.fist = track.fistFrames >= 2;
     if (!track.neutral) {
-      track.openFrames = !track.fistCandidate && track.ratio >= sensitivity + .14 ? track.openFrames + 1 : 0;
+      // At startup, a relaxed open hand can sit below the wider release threshold.
+      track.openFrames = !track.fistCandidate && track.ratio >= sensitivity + .05 ? track.openFrames + 1 : 0;
       track.neutral = track.openFrames >= 2;
     }
-    const tipShift = continuous ? Math.hypot(raw[8].x - detection.center.x - (oldRaw[8].x - oldCenter.x),
-      raw[8].y - detection.center.y - (oldRaw[8].y - oldCenter.y)) : Infinity;
-    track.precise = continuous && tipShift <= Math.max(28, .65 * track.size);
-    if (track.precise || !track.renderLm || !continuous) track.renderLm = landmarks;
     if (continuous && !track.precise) {
-      track.generation++;
-      track.neutral = track.pinch = false;
-      track.openFrames = 0;
+      // Discard one implausible index sample without dropping the whole hand.
+      // A second consecutive outlier invalidates the gesture generation.
+      if (++track.tipOutliers === 2) {
+        track.generation++;
+        track.neutral = track.pinch = false;
+        track.openFrames = 0;
+        track.relativeTip = tip;
+      }
+    } else {
+      track.tipOutliers = 0;
+      track.relativeTip = tip;
     }
-    if (track.fistCandidate && track.pinch) {
-      track.generation++;
-      track.neutral = track.pinch = false;
-      track.openFrames = 0;
-    }
-    if (track.neutral && track.precise && !track.fistCandidate) updatePinch(track, track.ratio, sensitivity);
+    if (track.neutral && track.precise && (track.pinch || !track.fistCandidate)) updatePinch(track, track.ratio, sensitivity);
     else {
       track.pinchVotes = 0;
       track.opening = track.closing = false;

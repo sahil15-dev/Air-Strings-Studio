@@ -9,8 +9,18 @@ function median(samples) {
 export function calibratePinch(open, closed) {
   if (open.length < 6 || closed.length < 6) return null;
   const a = median(open), b = median(closed);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || a - b < .22 || b > .34) return null;
-  return clamp(Math.min(a - .17, b + (a - b) * .38), .22, .42);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a - b < .22 || b > .36) return null;
+  const lower = Math.max(.22, b + .04);
+  const upper = Math.min(.42, a - .17);
+  if (lower > upper) return null;
+  return clamp(b + (a - b) * .38, lower, upper);
+}
+
+export function calibrateMovement(samples, current = 175) {
+  if (samples.length < 2 || samples.some(speed => !Number.isFinite(speed) || speed < 70)) return null;
+  // Learn from the slower valid sweep. A fast practice run cannot make the
+  // existing instrument less responsive to a subsequent slower sweep.
+  return Math.round(clamp(Math.min(...samples) * .55, 100, current) / 5) * 5;
 }
 
 export function frameLighting(rgba) {

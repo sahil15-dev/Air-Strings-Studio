@@ -22,19 +22,30 @@ test('two fresh free pinches preview, confirm release, and use their last held g
   assert.deepEqual(completion.settled, preview.ids);
 });
 
-test('missing or reappearing hand cancels even when the other releases', () => {
-  const { preview } = advanceHandPreview(null, [actor('1:1', 20), actor('2:1', 200)], 80);
-  for (const remaining of [[actor('1:1', 30, false)], [actor('1:1', 30, false), actor('2:2', 200)]]) {
-    const result = advanceHandPreview({ ...preview, armed: true }, remaining, 190);
+test('short occlusion freezes the preview and requires both original pinches before release', () => {
+  const left = actor('1:1', 20), right = actor('2:1', 200);
+  const { preview } = advanceHandPreview(null, [left, right], 80);
+  const gap = advanceHandPreview({ ...preview, armed: true }, [left], 190).preview;
+  assert.equal(gap.phase, Gesture.TRACKING_GAP);
+  assert.deepEqual(gap.last, preview.last);
+  const resumed = advanceHandPreview(gap, [left, right], 265).preview;
+  assert.equal(resumed.phase, Gesture.TWO_HAND_PREVIEW);
+  assert.equal(advanceHandPreview(resumed, [actor('1:1', 30, false), right], 305).commit, preview.last);
+  for (const [remaining, time] of [[[left, actor('2:2', 200)], 371], [[actor('1:1', 30, false), right], 235]]) {
+    const result = advanceHandPreview(gap, remaining, time);
     assert.equal(result.commit, undefined);
     assert.deepEqual(result.settled, ['1:1', '2:1']);
+    assert.ok(result.reason);
   }
+  assert.equal(advanceHandPreview(gap, [left, right], 200, 'Hand input paused').reason, 'Hand input paused');
 });
 
 test('a pinch held long before the other hand does not start a preview', () => {
   const a = actor('1:1', 20), b = actor('2:1', 200);
   b.st.pinchAt = 750;
-  assert.equal(advanceHandPreview(null, [a, b], 780).preview, undefined);
+  assert.ok(advanceHandPreview(null, [a, b], 780).preview);
+  b.st.pinchAt = 1270;
+  assert.equal(advanceHandPreview(null, [a, b], 1280).preview, undefined);
 });
 
 test('six-pixel jitter and stale samples stay quiet, intentional reversals can pluck', () => {
@@ -59,6 +70,35 @@ test('swept crossing rejects endpoint hits, hover, and string motion alone', () 
   const previous = { a: point(0, 0), b: point(200, 0) };
   assert.equal(pluckCrossing(point(100, 5), point(100, 5), a, b, previous), null);
   assert.deepEqual(pluckCrossing(point(100, -5), point(100, 15), a, b, previous), { u: .5, direction: 1 });
+});
+
+test('a diagonal swipe uses consecutive samples and can finish inside the old dead zone', () => {
+  const contacts = new Map(), a = point(0, 40), b = point(200, 40);
+  const push = (x, y, time) => handCrossing(contacts, 1, point(x, y), a, b, time, 8, 175);
+  assert.equal(push(90, 30, 0).hit, undefined);
+  assert.equal(push(96, 35, 20).hit, undefined);
+  assert.equal(push(102, 40, 40).intersection, true);
+  const hit = push(108, 44, 60);
+  assert.equal(hit.hit.u, .51);
+  assert.equal(hit.velocity, 250);
+  assert.equal(push(116, 42, 80).hit, undefined, 'a partial crossing cannot immediately rearm');
+});
+
+test('a fast observed segment crosses both directions without requiring a point on the string', () => {
+  const contacts = new Map(), a = point(0, 40), b = point(300, 40);
+  const push = (x, y, time) => handCrossing(contacts, 1, point(x, y), a, b, time, 8, 175);
+  assert.equal(push(80, -50, 0).hit, undefined);
+  assert.ok(push(180, 116, 24).velocity > 3300);
+  assert.equal(push(140, -50, 48).hit.direction, -1);
+  assert.equal(push(2, -25, 90).hit, undefined);
+  assert.equal(push(4, 64, 111).hit, undefined, 'near-terminal crossings are guarded');
+});
+
+test('moving a string clears its armed side while a stationary nearby string remains playable', () => {
+  const contacts = new Map(), a = point(0, 40), b = point(300, 40);
+  for (const id of [1, 2]) handCrossing(contacts, id, point(120, 25), a, b, 0, 8, 175);
+  assert.equal(handCrossing(contacts, 1, point(120, 65), point(0, 45), point(300, 45), 33, 8, 175).reason, 'String moved');
+  assert.ok(handCrossing(contacts, 2, point(120, 65), a, b, 33, 8, 175).hit);
 });
 
 test('debounce is scoped to finger and string, and fist progress resets on target change', () => {

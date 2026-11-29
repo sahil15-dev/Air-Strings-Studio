@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { autoQuality, energyFronts, QUALITY, strike, strikeEnergy, waveCoefficients, waveOffset } from '../src/physics.js';
 import { centerCrop, normalizedStrings, readArrangement, readLibrary } from '../src/studio-state.js';
-import { calibratePinch, frameLighting } from '../src/calibration.js';
+import { calibrateMovement, calibratePinch, frameLighting } from '../src/calibration.js';
 import { cameraCover, pinchRatio, projectLandmark } from '../src/tracking.js';
 import { StageEffects } from '../src/stage-effects.js';
 
@@ -59,9 +59,26 @@ test('pinch calibration tolerates outliers and rejects poorly separated poses', 
   assert.ok(Math.abs(calibratePinch([.82, .83, .82, .84, .84, .08], [.14, .13, .12, .13, .13, .8]) - .3941) < 1e-9);
   assert.equal(calibratePinch(Array(8).fill(.43), Array(8).fill(.38)), null);
   assert.equal(calibratePinch([.8], [.15]), null);
+  assert.ok(Math.abs(calibratePinch(Array(8).fill(.60), Array(8).fill(.35)) - .42) < 1e-9);
   assert.match(frameLighting(new Uint8ClampedArray([28, 28, 28, 255])), /Dim/);
   assert.match(frameLighting(new Uint8ClampedArray([240, 240, 240, 255])), /Bright background/);
   assert.match(frameLighting(new Uint8ClampedArray([108, 108, 108, 255])), /usable/);
+});
+
+test('synthetic bright and dim camera frames produce distinct lighting guidance', () => {
+  const frame = level => Uint8ClampedArray.from({ length: 24 * 16 * 4 },
+    (_, offset) => offset % 4 === 3 ? 255 : level);
+  assert.match(frameLighting(frame(35)), /Dim/);
+  assert.match(frameLighting(frame(238)), /Bright background/);
+  assert.match(frameLighting(frame(135)), /usable/);
+});
+
+test('movement calibration learns from the slower valid practice sweep', () => {
+  assert.equal(calibrateMovement([250, 980]), 140);
+  assert.equal(calibrateMovement([800, 900], 110), 110);
+  assert.equal(calibrateMovement([92, 400]), 100);
+  assert.equal(calibrateMovement([50, 400]), null);
+  assert.equal(calibrateMovement([300]), null);
 });
 
 test('a camera-plane overlap with separated 3D fingertips is not a close pinch', () => {

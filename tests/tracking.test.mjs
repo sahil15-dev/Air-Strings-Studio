@@ -45,7 +45,7 @@ test('crossing, detector result reorder and low confidence preserve established 
   assert.equal(right.generation, 1);
 });
 
-test('a missing observation invalidates gestures immediately and starts a new coverage generation', () => {
+test('a short missing observation hides the pose and resumes the same identity without a fresh crossing', () => {
   const tracker = new HandTracker();
   tracker.update(results([.5, 'Left', false]), 100, view);
   tracker.update(results([.5, 'Left', false]), 133, view);
@@ -55,15 +55,18 @@ test('a missing observation invalidates gestures immediately and starts a new co
   assert.equal(track.pinch, true);
   tracker.update(results(), 232, view);
   assert.equal(track.visible, false);
-  tracker.update(results([.52, 'Left', false]), 265, view);
+  assert.equal(tracker.detected, 0);
+  tracker.update(results([.52, 'Left', true]), 265, view);
   assert.equal(tracker.tracks.get(track.id), track);
+  assert.equal(track.generation, 1);
+  assert.equal(track.pinch, true);
+  assert.equal(track.fresh, false);
+  tracker.expire(450);
+  assert.equal(track.visible, false);
+  tracker.update(results([.52, 'Left', true]), 465, view);
   assert.equal(track.generation, 2);
   assert.equal(track.pinch, false);
-  assert.equal(track.fresh, false);
-  assert.equal(track.prev, track.lm);
-  tracker.expire(390);
-  assert.equal(track.visible, false);
-  tracker.expire(560);
+  tracker.expire(750);
   assert.equal(tracker.tracks.size, 0);
 });
 
@@ -73,9 +76,12 @@ test('indistinguishable low-confidence overlap freezes both hand identities', ()
   tracker.update(results([.5, null, false], [.5, null, false]), 133, view);
   assert.equal(tracker.reason, 'Overlapping hand assignments');
   assert.ok([...tracker.tracks.values()].every(track => !track.visible));
+  assert.equal(tracker.overlappingPoses.length, 2);
+  assert.ok(tracker.overlappingPoses.every(pose => pose.raw.length === 21));
   tracker.update(results([.54, 'Right', false], [.46, 'Left', false]), 166, view);
   assert.equal(tracker.tracks.size, 2);
-  assert.ok([...tracker.tracks.values()].every(track => track.visible && track.generation === 2 && !track.neutral));
+  assert.ok([...tracker.tracks.values()].every(track => track.visible && track.generation === 1 && !track.fresh));
+  assert.equal(tracker.overlappingPoses.length, 0);
 });
 
 test('closed startup and a one-frame displaced index cannot arm a gesture', () => {
@@ -92,8 +98,11 @@ test('closed startup and a one-frame displaced index cannot arm a gesture', () =
   displaced.landmarks[0][8].y -= .23;
   tracker.update(displaced, 232, view);
   assert.equal(track.precise, false);
-  assert.equal(track.neutral, false);
-  assert.equal(track.generation, 2);
+  assert.equal(track.neutral, true);
+  tracker.update(results([.5, 'Left', false]), 265, view);
+  assert.equal(track.precise, true);
+  assert.equal(track.fresh, false);
+  assert.equal(track.generation, 1);
 });
 
 test('a close thumb and index in a closed fist do not become a pinch', () => {
@@ -111,6 +120,36 @@ test('a close thumb and index in a closed fist do not become a pinch', () => {
   assert.equal(track.neutral, true);
   assert.equal(track.fist, true);
   assert.equal(track.pinch, false);
+});
+
+test('a relaxed open pose below the release threshold can prime a new pinch', () => {
+  const tracker = new HandTracker();
+  const relaxed = results([.5, 'Left', false]);
+  relaxed.landmarks[0][4].x = .513;
+  relaxed.landmarks[0][8].x = .487;
+  tracker.update(relaxed, 100, view);
+  tracker.update(relaxed, 133, view);
+  const [track] = tracker.tracks.values();
+  assert.ok(track.ratio > .37 && track.ratio < .46);
+  assert.equal(track.neutral, true);
+  tracker.update(results([.5, 'Left']), 166, view);
+  tracker.update(results([.5, 'Left']), 199, view);
+  assert.equal(track.pinch, true);
+});
+
+test('quick index motion remains precise when its distal joint follows', () => {
+  const tracker = new HandTracker();
+  const open = results([.5, 'Left', false]);
+  tracker.update(open, 100, view);
+  tracker.update(open, 133, view);
+  const swipe = results([.5, 'Left', false]);
+  swipe.landmarks[0][7].y += .12;
+  swipe.landmarks[0][8].y += .12;
+  tracker.update(swipe, 166, view);
+  const [track] = tracker.tracks.values();
+  assert.equal(track.precise, true);
+  assert.equal(track.fresh, true);
+  assert.notEqual(track.raw[8].y, track.lm[8].y, 'the filter still has separate positional lag');
 });
 
 test('pinch has two-sample confirmation, hysteresis and cancellable release', () => {

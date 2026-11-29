@@ -61,13 +61,13 @@ export class StageEffects {
     while (this.rings[0] && time - this.rings[0].t0 > .45) this.rings.shift();
   }
 
-  draw(ctx, time, scattering) {
+  draw(ctx, time, scattering, brightness = 1) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
     ctx.lineWidth = 1.6;
     for (const p of this.particles) {
-      ctx.globalAlpha = 1 - p.t / p.life;
+      ctx.globalAlpha = (1 - p.t / p.life) * brightness;
       ctx.beginPath();
       if (p.length) {
         const speed = Math.hypot(p.vx, p.vy) || 1;
@@ -84,7 +84,7 @@ export class StageEffects {
     for (const ring of this.rings) {
       const k = clamp((time - ring.t0) / .45, 0, 1);
       const radius = 6 + (17 + 15 * ring.force) * (1 - (1 - k) ** 2);
-      ctx.globalAlpha = (1 - k) * .8;
+      ctx.globalAlpha = (1 - k) * .8 * brightness;
       ctx.strokeStyle = ring.tint;
       ctx.lineWidth = 1.5;
       ctx.beginPath();

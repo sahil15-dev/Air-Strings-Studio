@@ -3,6 +3,8 @@ import { AUDITION, auditionGain, seededNoise, timbre } from './timbre.js';
 
 const COMPRESSOR_LOOKAHEAD = .006;
 const MAX_VOICES = 24;
+const STARTUP_NOTE_MS = 120;
+const RESUME_KEY_MS = 750;
 
 function roomImpulse(context) {
   const frames = Math.round(context.sampleRate * .7);
@@ -20,7 +22,7 @@ function roomImpulse(context) {
 }
 
 export const Audio = {
-  context: null, ready: null, node: null, dest: null, fallback: false,
+  context: null, ready: null, node: null, dest: null, meter: null, resuming: null, fallback: false,
   volume: .67, reverb: .25, voiceCount: 0, pending: [], fallbackVoices: [],
   engine: 'studio', timbre: 'natural', auditionTimers: [],
 
@@ -34,7 +36,12 @@ export const Audio = {
         this.ready = this.loadWorklet(this.context);
       }
       const context = this.context;
-      if (context.state !== 'running') await context.resume();
+      if (context.state !== 'running') {
+        this.resuming ??= context.resume().finally(() => {
+          if (this.context === context) this.resuming = null;
+        });
+        await this.resuming;
+      }
       await this.ready;
       this.flushPending();
       return context === this.context && context.state === 'running';
@@ -80,6 +87,8 @@ export const Audio = {
     if (context.createMediaStreamDestination) {
       this.dest = context.createMediaStreamDestination();
       ceiling.connect(this.dest);
+      this.meter = context.createAnalyser();
+      ceiling.connect(this.meter);
     }
   },
 
@@ -110,21 +119,22 @@ export const Audio = {
     this.flushPending();
   },
 
-  pluck(frequency, velocity, position, pan, decay, scheduled) {
+  pluck(frequency, velocity, position, pan, decay, scheduled, resumeKey = false) {
     const event = { type: 'pluck', frequency, velocity, position, pan, decay, engine: this.engine, timbre: this.timbre };
     const context = this.context;
     const ready = this.node || this.fallback;
     if (context?.state === 'running' && ready) {
       scheduled(this.sendPluck(event));
-    } else if (context && !ready && this.pending.length < MAX_VOICES) {
-      const pending = { event, scheduled, timer: setTimeout(() => {
+    } else if (context && (this.resuming || !ready) && this.pending.length < MAX_VOICES) {
+      const priority = resumeKey && Boolean(this.resuming) && !this.pending.some(note => note.priority);
+      const pending = { event, scheduled, priority, timer: setTimeout(() => {
         const index = this.pending.indexOf(pending);
         if (index < 0) return;
         this.pending.splice(index, 1);
-        scheduled(performance.now());
-      }, 120) };
+        scheduled(null);
+      }, priority ? RESUME_KEY_MS : STARTUP_NOTE_MS) };
       this.pending.push(pending);
-    } else scheduled(performance.now());
+    } else scheduled(null);
   },
 
   flushPending() {
@@ -137,16 +147,17 @@ export const Audio = {
 
   sendPluck(event) {
     const context = this.context;
-    const quantumLead = 256 / context.sampleRate;
-    const when = context.currentTime + quantumLead;
+    const now = performance.now(), audioTime = context.currentTime;
+    const frame = Math.round(audioTime * context.sampleRate) + 256;
+    const when = frame / context.sampleRate;
     if (this.node) {
-      this.node.port.postMessage({ ...event, frame: Math.round(when * context.sampleRate) });
+      this.node.port.postMessage({ ...event, frame });
     } else {
       this.playFallback(event, when);
     }
     // Estimate when the signal reaches the shared speaker/recording tap.
     // Device buffering is intentionally excluded.
-    return performance.now() + (quantumLead + COMPRESSOR_LOOKAHEAD) * 1000;
+    return now + (when - audioTime + COMPRESSOR_LOOKAHEAD) * 1000;
   },
 
   async audition(engine) {
@@ -233,7 +244,7 @@ export const Audio = {
     this.cancelAudition();
     for (const pending of this.pending) clearTimeout(pending.timer);
     this.pending.length = this.fallbackVoices.length = this.voiceCount = 0;
-    this.context = this.node = this.dest = this.ready = this.wet = this.master = this.bus = null;
+    this.context = this.node = this.dest = this.meter = this.resuming = this.ready = this.wet = this.master = this.bus = null;
     this.fallback = false;
     if (context && context.state !== 'closed') void context.close().catch(() => {});
   }
