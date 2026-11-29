@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const baseline = process.argv.includes('--baseline');
 const soak = process.argv.includes('--soak');
+const liveModel = process.argv.includes('--live-model');
 const appUrl = process.env.AIRSTRINGS_URL ?? 'http://127.0.0.1:5173/';
 const output = resolve(process.env.AIRSTRINGS_QA_OUTPUT ?? `artifacts/website-qa/${soak ? 'soak' : 'latest'}`);
 await mkdir(output, { recursive: true });
@@ -16,12 +18,19 @@ const chrome = spawn(chromePath, [
   '--no-first-run', '--mute-audio', `--user-data-dir=${profile}`, 'about:blank'
 ], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 try {
-  const pending = new Map(), errors = [], failedAssets = [];
+  await run();
+} finally {
+  chrome.kill();
+}
+
+async function run() {
+  const pending = new Map(), errors = [], failedAssets = [], externalRequests = [];
   let sequence = 0, sessionId, remainder = '';
   const fixtureModel = Buffer.from(`
     export const FilesetResolver = { forVisionTasks: async () => null };
     export const HandLandmarker = { createFromOptions: async () => ({
       detectForVideo(surface) {
+        if (window.failCameraInference) throw new Error('Synthetic inference failure');
         if (!(surface instanceof HTMLCanvasElement)) throw new Error('Expected a shared camera snapshot');
         const { width, height } = surface;
         const color = surface.getContext('2d').getImageData(Math.round(.54 * width), Math.round(.25 * height), 1, 1).data;
@@ -43,6 +52,12 @@ try {
       const message = JSON.parse(wire);
       if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails);
       if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') errors.push(message.params.args);
+      if (liveModel && message.method === 'Network.requestWillBeSent') {
+        const { url, method, hasPostData } = message.params.request;
+        if (/^https?:/.test(url) && new URL(url).origin !== new URL(appUrl).origin) {
+          externalRequests.push({ url, method, hasPostData });
+        }
+      }
       if (message.method === 'Network.responseReceived') {
         const { response, type } = message.params;
         if (response.status >= 400 && ['Document', 'Script', 'Stylesheet', 'Image', 'Media', 'Font'].includes(type) &&
@@ -66,7 +81,10 @@ try {
   function send(method, params = {}) {
     const id = ++sequence;
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error(`Chrome did not respond to ${method}`)), 12000);
+      const timeout = setTimeout(() => {
+        const detail = liveModel ? `\n${JSON.stringify({ externalRequests, errors })}` : '';
+        reject(new Error(`Chrome did not respond to ${method}${detail}`));
+      }, liveModel ? 30000 : 12000);
       pending.set(id, { resolve, reject, timeout });
       chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
     });
@@ -92,7 +110,7 @@ try {
       bytes: window.recordedBlob?.size,
       pointerTrace: window.pointerTrace
     })`);
-    assert.fail(`${description}\n${JSON.stringify({ page, errors })}`);
+    assert.fail(`${description}\n${JSON.stringify({ page, errors, externalRequests })}`);
   }
   async function mouse(type, x, y, button = 'none', buttons = 0, modifiers = 0) {
     await send('Input.dispatchMouseEvent', { type, x, y, button, buttons, modifiers, clickCount: button === 'none' ? 0 : 1 });
@@ -188,6 +206,48 @@ try {
   await send('Page.enable');
   await send('Page.setDownloadBehavior', { behavior: 'deny' });
   await send('Network.enable');
+  if (liveModel) {
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async constraints => {
+        if (constraints.audio !== false) throw new Error('Expected video-only capture');
+        const canvas = document.createElement('canvas');
+        canvas.width = 320; canvas.height = 180;
+        const ctx = canvas.getContext('2d');
+        let frame = 0;
+        setInterval(() => {
+          ctx.fillStyle = frame++ % 2 ? '#444' : '#555';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }, 33);
+        const stream = canvas.captureStream(30);
+        window.liveModelTrack = stream.getVideoTracks()[0];
+        return stream;
+      } });
+    ` });
+    await send('Page.navigate', { url: appUrl });
+    await until('window.__airStrings && document.querySelector("#goCam")');
+    await click('#goCam');
+    await until('document.querySelector("#statusTxt").textContent === "Hands: 0"');
+    await wait(2000);
+    assert.equal(await evaluate('document.querySelector("#statusTxt").textContent'), 'Hands: 0');
+    await click('#bCam');
+    assert.equal(await evaluate('liveModelTrack.readyState'), 'ended');
+    const allowed = [
+      /^https:\/\/fonts\.googleapis\.com\/css2\?/,
+      /^https:\/\/fonts\.gstatic\.com\/s\//,
+      /^https:\/\/cdn\.jsdelivr\.net\/npm\/@mediapipe\/tasks-vision@0\.10\.14\/(?:vision_bundle\.mjs|wasm\/[\w-]+\.(?:js|wasm))$/,
+      /^https:\/\/storage\.googleapis\.com\/mediapipe-models\/hand_landmarker\/hand_landmarker\/float16\/1\/hand_landmarker\.task$/
+    ];
+    assert.ok(externalRequests.some(request => request.url.endsWith('.wasm')));
+    assert.ok(externalRequests.some(request => request.url.endsWith('.task')));
+    for (const request of externalRequests) {
+      assert.equal(request.method, 'GET');
+      assert.ok(!request.hasPostData && allowed.some(pattern => pattern.test(request.url)), request.url);
+    }
+    assert.deepEqual(errors, [], 'Live model browser errors');
+    console.log(JSON.stringify({ liveModel: true, externalRequests }, null, 2));
+    return;
+  }
   // Match both runs without third-party requests. Camera scenarios use synthetic input.
   await send('Network.setBlockedURLs', { urls: ['https://fonts.googleapis.com/*', 'https://fonts.gstatic.com/*',
     'https://cdn.jsdelivr.net/*', 'https://storage.googleapis.com/*'] });
@@ -216,8 +276,12 @@ try {
       if (blob instanceof Blob) window.recordedBlob = blob;
       return createUrl(blob);
     };
+    window.captureRequests = [];
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
-      configurable: true, value: async () => { throw new DOMException('Synthetic denial', 'NotAllowedError'); }
+      configurable: true, value: async constraints => {
+        captureRequests.push(constraints);
+        throw new DOMException('Synthetic denial', 'NotAllowedError');
+      }
     });
     window.perfProbe = { gradient: 0, sin: 0, stroke: 0 };
     for (const method of ['createRadialGradient', 'createLinearGradient']) {
@@ -237,17 +301,43 @@ try {
   ` });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   if (!baseline) {
-    for (const path of ['qa/private/', '.git/config', '.phase-qa/', 'artifacts/website-qa/latest/browser-performance.webm']) {
+    for (const path of ['qa/private/', '.git/config', '.phase-qa/', 'artifacts/website-qa/latest/browser-performance.webm',
+      '.env', '.env.local', 'docs/private/', 'src/%2e%2e/package.json']) {
       assert.equal((await fetch(new URL(path, appUrl))).status, 404, path + ' must stay outside the local web surface');
     }
+    const response = await fetch(appUrl, { method: 'HEAD' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-frame-options'), 'DENY');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    const policy = response.headers.get('content-security-policy');
+    assert.match(policy, /frame-ancestors 'none'/);
+    assert.match(policy, /script-src 'self' 'wasm-unsafe-eval'/);
+    assert.match(policy, /connect-src 'self'/);
+    assert.doesNotMatch(policy, /'unsafe-inline'|'unsafe-eval'/);
+    assert.equal((await fetch(appUrl, { method: 'POST' })).status, 405);
+    const otherHost = await new Promise((resolve, reject) => {
+      get(appUrl, { headers: { Host: 'other.invalid' } }, res => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject);
+    });
+    assert.equal(otherHost, 403);
   }
   await send('Page.navigate', { url: appUrl });
   await until('window.__airStrings && document.fonts.status === "loaded"', 'The served app failed to load');
   await screenshot('desktop-intro');
   if (!baseline) {
+    assert.deepEqual(await evaluate('captureRequests'), []);
+    assert.equal(await evaluate('recordings.length'), 0);
+    assert.deepEqual(await evaluate(`['camera', 'microphone', 'geolocation'].map(
+      name => document.featurePolicy.allowsFeature(name))`), [true, false, false]);
     await click('#goCam');
     await until('document.querySelector("#statusTxt").textContent.includes("Camera blocked")');
     assert.equal(await evaluate('!document.querySelector("#intro").hidden'), true);
+    const requests = await evaluate('captureRequests');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].audio, false);
   }
   await click('#goPtr');
   await until('document.querySelector("#intro").hidden');
@@ -851,13 +941,34 @@ try {
     await assertCameraAlignment(false, 'portrait-camera-alignment');
     await field('#sMirror', true);
     await evaluate('interruptedCamera.dispatchEvent(new Event("ended"))');
-    await evaluate('clearInterval(paintFixture)');
     await until('document.querySelector("#statusTxt").textContent === "Pointer mode" && interruptedCamera.readyState === "ended"');
+    await evaluate('clearInterval(paintFixture); window.failCameraInference = true;');
+    await click('#bCam');
+    await until('document.querySelector("#statusTxt").textContent === "Hand tracking stopped. Pointer mode"');
+    assert.equal(await evaluate('interruptedCamera.readyState'), 'ended');
+    assert.equal(await evaluate('document.querySelector("#cam").srcObject === null'), true);
+    await evaluate('clearInterval(paintFixture)');
     await send('Fetch.disable');
 
     // Simulate module failure while using the real Web Audio fallback graph.
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await send('Page.reload', { ignoreCache: true });
+    await until('window.__airStrings && !document.querySelector("#intro").hidden');
+    await send('Network.setBlockedURLs', { urls: ['https://fonts.googleapis.com/*', 'https://fonts.gstatic.com/*',
+      'https://cdn.jsdelivr.net/*', 'https://storage.googleapis.com/*'] });
+    await evaluate(`Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: async () => {
+      const canvas = document.createElement('canvas');
+      canvas.getContext('2d').fillRect(0, 0, 10, 10);
+      const stream = canvas.captureStream(30);
+      window.failedModelTrack = stream.getVideoTracks()[0];
+      requestAnimationFrame(() => canvas.getContext('2d').fillRect(10, 10, 10, 10));
+      return stream;
+    } })`);
+    await click('#goCam');
+    await until('document.querySelector("#statusTxt").textContent === "Hand model failed. Pointer mode"');
+    assert.equal(await evaluate('failedModelTrack.readyState'), 'ended');
+    assert.equal(await evaluate('document.querySelector("#cam").srcObject === null'), true);
     await send('Page.reload', { ignoreCache: true });
     await until('window.__airStrings && !document.querySelector("#intro").hidden');
     await evaluate(`AudioWorklet.prototype.addModule = async () => { throw new DOMException('Synthetic module failure', 'AbortError'); }`);
@@ -875,6 +986,4 @@ try {
   console.log(JSON.stringify({ run: baseline ? 'baseline' : 'studio', browser: await evaluate('navigator.userAgent'), renderer, metrics }, null, 2));
   assert.deepEqual(errors, [], 'Uncaught app exceptions');
   assert.deepEqual(failedAssets, [], 'Failed local documents and assets');
-} finally {
-  chrome.kill();
 }

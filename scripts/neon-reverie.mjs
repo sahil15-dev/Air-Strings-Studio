@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { physicalLengthToHz } from '../src/pitch.js';
@@ -18,6 +18,7 @@ const layout = [
 ];
 const keys = '1234567890-=';
 const preferWebm = process.argv.includes('--webm');
+const verifyRelease = process.argv.includes('--verify-release');
 const frequency = midi => 440 * 2 ** ((midi - 69) / 12);
 function stringLength(hz) {
   let low = 60, high = width;
@@ -230,6 +231,44 @@ async function verifyAudio(onset) {
   })()`, 15000);
 }
 
+async function verifyReleasedShowcase() {
+  const rootReadme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  const demoReadme = await readFile(new URL('../docs/demo/README.md', import.meta.url), 'utf8');
+  const assets = [
+    ['releaseVideo', 'neon-reverie.mp4', 'video/mp4'],
+    ['releasePoster', 'neon-reverie-poster.png', 'image/png']
+  ];
+  for (const [key, file, type] of assets) {
+    assert.ok(rootReadme.includes(`(docs/demo/${file})`), `Missing root README link to ${file}`);
+    assert.ok(demoReadme.includes(`(${file})`), `Missing demo README link to ${file}`);
+    const bytes = await readFile(new URL(`../docs/demo/${file}`, import.meta.url));
+    await evaluate('window.releaseParts = []');
+    for (let offset = 0; offset < bytes.length; offset += 49152) {
+      const data = bytes.subarray(offset, offset + 49152).toString('base64');
+      await evaluate(`releaseParts.push(Uint8Array.from(atob('${data}'), character => character.charCodeAt(0)))`);
+    }
+    await evaluate(`showcaseBlobs.${key} = new Blob(releaseParts, { type: '${type}' }); window.releaseParts = [];`);
+  }
+  assert.ok(rootReadme.includes('(docs/demo/README.md)'));
+  const poster = await evaluate(`(async () => {
+    const image = await createImageBitmap(showcaseBlobs.releasePoster);
+    const size = [image.width, image.height];
+    image.close();
+    return size;
+  })()`);
+  assert.deepEqual(poster, [width, height]);
+  const video = await verifyVideo('releaseVideo', 2.9);
+  assert.deepEqual([video.width, video.height], [width, height]);
+  assert.deepEqual(video.codecs, ['avc1', 'mp4a']);
+  assert.ok(video.duration >= 38 && video.duration <= 40);
+  assert.ok(video.peak > .02 && video.peak < .85 && video.motionSamples > 40);
+  assert.ok(Array.from({ length: 32 }, (_, second) => video.wholeSecondRms[second + 3]).every(level => level > .0004),
+    'The checked-in MP4 has an unexpectedly quiet musical section');
+  await saveBlob('contact', 'neon-reverie-release-contact.png');
+  assert.deepEqual(errors, [], 'Showcase browser errors');
+  console.log(JSON.stringify({ poster, video }));
+}
+
 try {
   const { targetInfos } = await send('Target.getTargets');
   ({ sessionId } = await send('Target.attachToTarget', {
@@ -282,6 +321,13 @@ try {
   await until('window.__airStrings && document.querySelector("#goPtr")');
   await click('#goPtr');
   await until('__airStrings.stats().audio === "worklet"');
+  if (verifyRelease) await verifyReleasedShowcase();
+  else await performShowcase();
+} finally {
+  chrome.kill();
+}
+
+async function performShowcase() {
   assert.equal(await evaluate('__airStrings.strings().length'), layout.length);
   const capabilities = await evaluate(`({
     scales: [...document.querySelector('#sScale').options].map(option => option.text),
@@ -378,6 +424,4 @@ try {
   assert.deepEqual(errors, [], 'Showcase browser errors');
   await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify({ notes: report.notes, render: report.render, output }));
-} finally {
-  chrome.kill();
 }

@@ -47,6 +47,8 @@ The application uses HTML, CSS, and JavaScript without a framework. MediaPipe Ta
 
 ## Testing and compatibility
 
+See [Security and privacy](docs/SECURITY.md) for webcam and recording data flows, local server protections, and security checks.
+
 ```sh
 npm test
 npm run check

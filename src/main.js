@@ -546,8 +546,9 @@ async function loadModel(request) {
     }
   } catch {
     if (request !== cameraRequest) return;
-    setStatus('Hand model failed. Camera only');
-    flashHint('Could not load the hand-tracking model. Mouse and touch still work.', 6000);
+    stopCamera();
+    setStatus('Hand model failed. Pointer mode');
+    flashHint('Could not load the hand-tracking model. Camera stopped. Mouse and touch still work.', 6000);
   }
 }
 
@@ -589,9 +590,12 @@ function trackFrame(now) {
     observedFrameAt = -Infinity;
     processDetection({}, now);
     if (++detErrors > 8) {
-      landmarker.close();
+      const failedModel = landmarker;
       landmarker = null;
-      setStatus('Hand tracking stopped. Camera only');
+      stopCamera();
+      setStatus('Hand tracking stopped. Pointer mode');
+      flashHint('Hand tracking stopped. Restart the camera to try again.', 6000);
+      try { failedModel.close(); } catch { /* The delegate may already have failed. */ }
     }
   }
 }

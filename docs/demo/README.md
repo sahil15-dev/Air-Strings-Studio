@@ -11,3 +11,5 @@ A software-controlled Chromium performance played the twelve keyboard controls, 
 Normal-speed Chromium playback decoded the entire take. The instrument scheduled all 110 score notes at their expected pitches and animated all twelve strings. Decoded audio peaked at 0.131 full scale.
 
 Start the application with `npm run dev`, then run `npm run demo:neon-reverie` in a second terminal. The [score and performance script](../../scripts/neon-reverie.mjs) use an isolated browser profile and save the recording, poster, and verification report under `artifacts/website-qa/neon-reverie/`. Set `AIRSTRINGS_URL` for a different local port or `AIRSTRINGS_CHROME` for a different Chromium executable.
+
+Run `npm run demo:neon-reverie -- --verify-release` with the server running to check both README links, decode the checked-in poster, and play the checked-in MP4 through to the end in Chromium while measuring its audio and motion.
